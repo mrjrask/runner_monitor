@@ -61,7 +61,7 @@ def worker_count(path=None, cores=None):
 
 
 def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
-    lock_dir = lock_dir or Path.home() / ".local/state/runner-monitor"
+    lock_dir = lock_dir or Path.home() / ".local/share/ci-host-locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = lock_dir / "ci-build.lock"
     # Never unlink a lock file; the kernel releases the lock when its holders exit.
