@@ -25,8 +25,8 @@ class RunnerTests(unittest.TestCase):
             fake = home / "actions-runner-empty"
             fake.mkdir()
             with patch.object(rm, "HOME", home):
-                self.assertIn(root, rm.discover([]))
-                self.assertNotIn(fake, rm.discover([]))
+                self.assertIn(root.resolve(), rm.discover([]))
+                self.assertNotIn(fake.resolve(), rm.discover([]))
 
     def test_process_tree(self):
         root = Path("/tmp/runner")
