@@ -50,6 +50,23 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(jobs[0]["project"], expected[1])
             self.assertEqual(rm.annotate_jobs(None, jobs, shared[1], False)[1][0]["project"], "Unknown project")
 
+    def test_project_mapping_without_runner_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / ".runner").write_bytes(b'\xef\xbb\xbf{"AgentName":"emm5pro"}')
+            self.assertEqual(rm.read_json(root / ".runner"), {"AgentName": "emm5pro"})
+            expected = ("https://github.com/mrjrask/desk_display", "mrjrask/desk_display", True)
+            (root / ".service").write_text("/Users/user/Library/LaunchAgents/actions.runner.mrjrask-desk_display.emm5pro.plist\n")
+            self.assertEqual(rm.project_identity(root, {}, {}), expected)
+            (root / ".service").unlink()
+            projects = {str(root): expected[1]}
+            self.assertEqual(rm.project_identity(root, {}, {}, projects), expected)
+            conf = root / "config.json"
+            conf.write_text(json.dumps({"projects": projects}))
+            args = rm.parse_args(["--config", str(conf)])
+            self.assertIn(root, args.root)
+            self.assertEqual(args.projects, projects)
+
     def test_process_tree(self):
         root = Path("/tmp/runner")
         rows = {
@@ -146,6 +163,20 @@ class HistoryTests(unittest.TestCase):
             jobs = history.report(24, now + 1)["jobs"]
             self.assertEqual(len(jobs), 2)
             self.assertEqual(jobs[1]["project"], "mrjrask/desk_display")
+
+    def test_explicit_mapping_backfills_old_unknown_jobs(self):
+        with tempfile.TemporaryDirectory() as d:
+            history = mf.History(Path(d) / "history.sqlite3")
+            now = 1_800_000_000
+            runner = {"id": "r", "host": "mac", "name": "runner", "scope": "Unknown",
+                      "status": "Listening", "cpu": 0, "ram": 1,
+                      "history": [{"name": "old", "finished": now - 500, "result": "Succeeded"}]}
+            history.record([runner], now)
+            mapped = {**runner, "scope": "https://github.com/mrjrask/desk_display",
+                      "project": "mrjrask/desk_display", "repository_scoped": True,
+                      "explicit_project": True, "history": []}
+            history.record([mapped], now + 1)
+            self.assertEqual(history.report(24, now + 1)["jobs"][0]["project"], "mrjrask/desk_display")
 
     def test_summary(self):
         self.assertEqual(mf.summary({"runners": [
@@ -249,6 +280,21 @@ class InstallerTests(unittest.TestCase):
                 install.uninstall(argparse.Namespace(purge=True), home)
                 self.assertFalse(state.exists())
                 self.assertFalse(config.exists())
+
+    def test_installer_persists_explicit_mapping(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            root = home / "actions-runner"
+            root.mkdir()
+            (root / ".runner").write_text("{}")
+            args = argparse.Namespace(agent_only=True, github=False, manage=False, notify=False,
+                                      remote=[], root=[], port=None, summary_port=None,
+                                      project=[str(root) + "=mrjrask/desk_display"])
+            with patch.object(install.platform, "system", return_value="Linux"):
+                install.install(args, home)
+            _, config, _, _ = install.paths(home)
+            self.assertEqual(json.loads((config / "config.json").read_text())["projects"],
+                             {str(root): "mrjrask/desk_display"})
 
     def test_launchagent_has_absolute_paths(self):
         with tempfile.TemporaryDirectory() as d:

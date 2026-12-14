@@ -60,6 +60,14 @@ Configuration is stored in ~/.config/runner-monitor/config.json. See examples/co
 }
 ```
 
+If a dedicated repository runner shows **Unknown project**, explicitly associate its installation directory with the repository:
+
+```bash
+bash install.sh --project "$HOME/actions-runner=owner/repository"
+```
+
+Repeat --project for additional runners. The mapping is persisted in the configuration and overrides automatic detection. Use this only for dedicated repository runners; previously unknown jobs from that same runner will be attributed to the specified project. Existing identified jobs are not overwritten.
+
 The command-line equivalents are repeatable --root and --remote. Settings in the JSON file are defaults; CLI options override scalar values and append roots/hosts. Edit the JSON booleans to disable optional features. The service reads settings at startup.
 
 ```bash

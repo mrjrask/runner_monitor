@@ -39,7 +39,7 @@ def command(*args, timeout=8):
 
 def read_json(path):
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         return {}
 
@@ -239,13 +239,17 @@ def config_value(config, key, default=None):
                  and v is not None and v != ''), default)
 
 
-def project_identity(root, info, config):
+def project_identity(root, info, config, projects=None):
     """Prefer registered URLs; fall back to the standard service label.
 
     A service label encodes owner-repo with a hyphen. It is not reversible
     when the owner or repository contains hyphens, so only construct an API
     URL when the split is unambiguous. A label alone is still useful for display.
     """
+    # An explicit path mapping is authoritative for dedicated repository runners.
+    for path, repository in (projects or {}).items():
+        if Path(path).expanduser().resolve() == root.resolve():
+            return 'https://github.com/' + repository, repository, True
     raw = config_value(config, 'githubUrl', '')
     if isinstance(raw, str):
         try:
@@ -264,10 +268,20 @@ def project_identity(root, info, config):
             label = (root / '.service').read_text().strip()
         except OSError:
             pass
+    label = Path(label).name
     if label.startswith('actions.runner.'):
         tail = label.removeprefix('actions.runner.').removesuffix('.service').removesuffix('.plist')
         agent = config_value(config, 'agentName', '')
-        registration = tail[:-(len(agent) + 1)] if isinstance(agent, str) and agent and tail.endswith('.' + agent) else ''
+        registration = ''
+        if isinstance(agent, str) and agent and tail.casefold().endswith('.' + agent.casefold()):
+            registration = tail[:-(len(agent) + 1)]
+        elif '.' in tail:
+            # Standard labels have a scope followed by the runner name.
+            # A dotted runner/repository makes this ambiguous without agentName;
+            # only accept a simple owner-repo label and one suffix component.
+            candidate, suffix = tail.split('.', 1)
+            if candidate.count('-') == 1 and '.' not in suffix and suffix:
+                registration = candidate
         if registration and re.fullmatch(r'[A-Za-z0-9_.-]+', registration):
             if registration.count('-') == 1:
                 owner, repo = registration.split('-', 1)
@@ -294,13 +308,15 @@ def local_snapshot(args):
         config = read_json(root / '.runner')
         listener, worker, cpu, ram, count = runner_processes(root, info, rows or {})
         active, history = events(root, info)
-        scope, project, repository_scoped = project_identity(root, info, config)
+        projects = getattr(args, 'projects', {})
+        scope, project, repository_scoped = project_identity(root, info, config, projects)
+        explicit_project = any(Path(p).expanduser().resolve() == root for p in projects)
         active, history = annotate_jobs(active, history, project, repository_scoped)
         status = 'Unknown' if rows is None else 'Active' if worker else 'Listening' if listener else 'Stopped'
         runners.append({
             'id': runner_id(host, str(root)), 'host': host, 'local': True, 'cores': os.cpu_count() or 1,
             'name': config_value(config, 'agentName', root.name), 'scope': scope,
-            'project': project, 'repository_scoped': repository_scoped,
+            'project': project, 'repository_scoped': repository_scoped, 'explicit_project': explicit_project,
             'runner_id': config_value(config, 'agentId'), 'path': str(root),
             'service': info.get('label') or 'Manual / unregistered service',
             'status': status, 'cpu': cpu if rows is not None else None,
@@ -418,6 +434,7 @@ def parse_args(argv=None):
     parser.add_argument('--config', type=Path, default=CONFIG_DIR / 'config.json')
     parser.add_argument('--root', type=lambda s: Path(s).expanduser(), action='append', default=[])
     parser.add_argument('--remote', action='append', default=[], help='SSH alias (repeatable)')
+    parser.set_defaults(projects={})
     parser.add_argument('--state', type=Path, default=STATE_DIR)
     parser.add_argument('--port', type=int, default=8768)
     parser.add_argument('--summary-port', type=int, default=8769, help='Read-only loopback metrics port; 0 disables')
@@ -442,13 +459,20 @@ def parse_args(argv=None):
             for key in ('root', 'remote'):
                 if key in conf and (not isinstance(conf[key], list) or not all(isinstance(v, str) for v in conf[key])):
                     raise ValueError(key + ' must be a list of strings')
+            projects = conf.get('projects', {})
+            if not isinstance(projects, dict) or not all(
+                    isinstance(p, str) and p and isinstance(v, str) and
+                    re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', v)
+                    for p, v in projects.items()):
+                raise ValueError('projects must map runner paths to owner/repository')
+            parser.set_defaults(projects=projects)
             parser.set_defaults(**{key: value for key, value in conf.items()
                                    if key in ('root', 'remote', 'github', 'manage', 'notify', 'no_browser',
                                               'port', 'summary_port', 'interval')})
         except (OSError, ValueError) as exc:
             parser.error('Invalid config: ' + str(exc))
     args = parser.parse_args(incoming)
-    args.root = [Path(p).expanduser() for p in args.root]
+    args.root = list(dict.fromkeys(Path(p).expanduser() for p in [*args.root, *args.projects]))
     args.remote = list(dict.fromkeys(args.remote))
     if (not isinstance(args.interval, (int, float)) or not 1 <= args.interval <= 3600 or
             not isinstance(args.port, int) or not 1 <= args.port <= 65535 or
