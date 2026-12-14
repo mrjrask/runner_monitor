@@ -472,7 +472,7 @@ def parse_args(argv=None):
         except (OSError, ValueError) as exc:
             parser.error('Invalid config: ' + str(exc))
     args = parser.parse_args(incoming)
-    args.root = [Path(p).expanduser() for p in args.root]
+    args.root = list(dict.fromkeys(Path(p).expanduser() for p in [*args.root, *args.projects]))
     args.remote = list(dict.fromkeys(args.remote))
     if (not isinstance(args.interval, (int, float)) or not 1 <= args.interval <= 3600 or
             not isinstance(args.port, int) or not 1 <= args.port <= 65535 or
