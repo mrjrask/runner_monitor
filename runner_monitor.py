@@ -14,7 +14,6 @@ import shutil
 import socket
 import subprocess
 import threading
-import tempfile
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
 from ci_guard import worker_count
+from storage_manager import Storage, DEFAULTS, save_policy, settings
 
 CONFIG_DIR = Path.home() / '.config/runner-monitor'
 STATE_DIR = Path.home() / '.local/state/runner-monitor'
@@ -409,18 +409,7 @@ def save_workers(value, path=None, cores=None):
     cores = max(1, cores or os.cpu_count() or 1)
     if type(value) is not int or not 1 <= value <= cores:
         raise ValueError(f'Workers must be an integer between 1 and {cores}')
-    path = path or POLICY_FILE
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Atomic replace prevents a waiting job from reading a partial setting.
-    fd, tmp = tempfile.mkstemp(prefix='.ci-policy-', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'w') as handle:
-            json.dump({'workers': value}, handle)
-            handle.write('\n')
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    save_policy(path or POLICY_FILE, {'workers': value})
     return value
 
 
@@ -437,6 +426,7 @@ class Monitor:
         self.control_lock = threading.Lock()
         self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
+        self.storage = Storage(args.state / 'storage.sqlite3', POLICY_FILE, self.storage_idle, self.control_lock)
 
     def local_loop(self):
         while not self.stop.is_set():
@@ -456,6 +446,7 @@ class Monitor:
                     self.snapshot = {**local, 'runners': runners, 'hosts': hosts,
                                      'github_enabled': bool(self.gh), 'github_requested': self.args.github,
                                      'host_metrics': self.metrics,
+                                     'storage_policy': settings(POLICY_FILE),
                                      'ci_policy': {'workers': worker_count(POLICY_FILE),
                                                    'max_workers': os.cpu_count() or 1,
                                                    'manageable': self.args.manage}}
@@ -467,6 +458,55 @@ class Monitor:
                 with self.lock:
                     self.snapshot = {**self.snapshot, 'message': 'Collection error: ' + type(exc).__name__}
             self.stop.wait(self.args.interval)
+
+    def storage_idle(self, runner):
+        # An online listener may accept work between an API check and deletion.
+        # Out-of-job cleanup therefore requires a persistently disabled service.
+        # Online runners clean their own caches under the workflow guard.
+        if not runner.get('local') or not runner.get('manageable'):
+            return False
+        root = Path(runner['path'])
+        info = discover(self.args.root).get(root)
+        if not info or info.get('system'):
+            return False
+        rows = process_table()
+        if rows is None or any(runner_processes(root, info, rows)[:2]):
+            return False
+        label = info.get('label', '')
+        if not re.fullmatch(r'actions\.runner\.[A-Za-z0-9_.-]+', label):
+            return False
+        disabled = command('/bin/launchctl', 'print-disabled', 'gui/' + str(os.getuid()))
+        return bool(disabled and re.search(r'"' + re.escape(label) + r'"\s*=>\s*(?:true|disabled)\b', disabled))
+
+    def storage_loop(self):
+        last = 0
+        while not self.stop.is_set():
+            try:
+                with self.lock:
+                    runners = [{**r, **self.api.get(r['id'], {})} for r in self.local]
+                if runners and (time.monotonic() - last >= 300 or self.storage.pending):
+                    self.storage.tick(runners, self.args.manage)
+                    last = time.monotonic()
+            except Exception as exc:
+                with self.storage.lock:
+                    self.storage.snapshot = {**self.storage.snapshot,
+                                             'message': 'Storage maintenance error: ' + type(exc).__name__}
+                last = time.monotonic()
+            self.stop.wait(5)
+
+    def storage_action(self, data):
+        if not self.args.manage:
+            raise ValueError('Storage management is disabled; enable --manage')
+        if data.get('action') == 'cleanup':
+            self.storage.request()
+            return {'message': 'Idle cleanup queued; results appear in Storage'}
+        if data.get('action') == 'settings':
+            updates = data.get('settings')
+            if not isinstance(updates, dict) or set(updates) != set(DEFAULTS):
+                raise ValueError('Provide all supported storage settings')
+            save_policy(POLICY_FILE, updates)
+            return {'message': 'Storage settings saved; future builds use the new minimum'}
+        raise ValueError('Unknown storage action')
 
     def remote_loop(self, alias):
         while not self.stop.is_set():
@@ -513,19 +553,60 @@ class Monitor:
             raise ValueError('CI management is disabled; enable --manage')
         return save_workers(value)
 
+    def _control_one(self, root, info, action):
+        rows = process_table()
+        if rows is None:
+            raise ValueError('Local runner process state unavailable')
+        listener, worker, *_ = runner_processes(root, info, rows)
+        if worker:
+            raise ValueError('Active job; skipped')
+        if action == 'start' and listener:
+            return 'Already running'
+        if action in ('stop', 'restart') and listener:
+            # Query GitHub immediately instead of relying on cached idle state.
+            config = read_json(root / '.runner')
+            scope, project, scoped = project_identity(root, info, config, self.args.projects)
+            rid = str(config_value(config, 'agentId', ''))
+            if not self.gh or not scoped or not rid.isdigit():
+                raise ValueError('Cannot verify GitHub idle state; skipped')
+            data, error = github_api(self.gh, f'repos/{project}/actions/runners/{rid}')
+            if error or not isinstance(data, dict) or data.get('status') != 'online' or data.get('busy') is not False:
+                raise ValueError('GitHub reports busy or unknown state; skipped')
+            rows = process_table()
+            if rows is None or runner_processes(root, info, rows)[1]:
+                raise ValueError('Active job or unknown state; skipped')
+        return manage_agent(info, action, False)
+
     def control(self, key, action):
         if not self.args.manage or platform.system() != 'Darwin':
             raise ValueError('Runner management is disabled')
-        with self.control_lock:
-            rows = process_table()
-            for root, info in discover(self.args.root).items():
-                if runner_id(socket.gethostname(), str(root)) != key:
-                    continue
-                _, worker, _, _, _ = runner_processes(root, info, rows or {})
-                with self.lock:
-                    github_busy = self.api.get(key, {}).get('github') == 'Active'
-                return manage_agent(info, action, rows is None or worker or github_busy)
+        if action not in ('start', 'stop', 'restart'):
+            raise ValueError('Invalid operation')
+        if not self.control_lock.acquire(blocking=False):
+            raise ValueError('Another service or cleanup operation is in progress')
+        try:
+            discovered = discover(self.args.root)
+            if key == 'all':
+                if action not in ('start', 'stop'):
+                    raise ValueError('Bulk operation supports start and stop only')
+                results = []
+                for root, info in sorted(discovered.items(), key=lambda item: str(item[0])):
+                    if info.get('system') or not info.get('label') or info.get('plist') != str(HOME / 'Library/LaunchAgents' / (info['label'] + '.plist')):
+                        continue
+                    config = read_json(root / '.runner')
+                    _, project, _ = project_identity(root, info, config, self.args.projects)
+                    try:
+                        result = self._control_one(root, info, action)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        result = 'Skipped/failed: ' + str(exc)
+                    results.append(project + ': ' + result)
+                return '; '.join(results) if results else 'No manageable local runner services'
+            for root, info in discovered.items():
+                if runner_id(socket.gethostname(), str(root)) == key:
+                    return self._control_one(root, info, action)
             raise ValueError('Unknown local runner')
+        finally:
+            self.control_lock.release()
 
 
 HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Actions Runner Monitor</title><style>
@@ -534,8 +615,8 @@ HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 <section id="summary" class="summary" aria-label="Runner totals"></section>
 <section id="overview" class="overview" aria-label="Host resources and CI settings"></section>
 <div id="message" class="warning" role="status"></div>
-<section class="panel" aria-label="Runners"><div class="table-toolbar"><div><h2>Runners <small id="runner-count"></small></h2></div><div class="filters"><input id="runner-search" type="search" placeholder="Find a runner…" aria-label="Find a runner"><select id="runner-filter" aria-label="Filter runners"><option value="all">All statuses</option><option value="active">Active</option><option value="idle">Listening</option><option value="attention">Needs attention</option></select><select id="runner-sort" aria-label="Sort runners"><option value="attention">Active / issues first</option><option value="name">Project A–Z</option><option value="cpu">Highest CPU</option><option value="ram">Highest memory</option></select></div></div>
-<div class="table-wrap"><table class="runner-table"><thead><tr><th scope="col">Project / runner</th><th scope="col">Local</th><th scope="col">GitHub</th><th scope="col">Current job</th><th scope="col" class="number">CPU %</th><th scope="col" class="number">RSS MB</th><th scope="col" class="number">Queued</th><th scope="col">Last result</th><th scope="col">Details</th></tr></thead><tbody id="runners"><tr><td colspan="9" class="empty">Connecting…</td></tr></tbody></table></div><div id="runner-detail" class="detail-panel" hidden></div></section>
+<section class="panel" aria-label="Runners"><div class="table-toolbar"><div><h2>Runners <small id="runner-count"></small></h2></div><div class="filters"><button id="start-all" type="button">Start all</button><button id="stop-all" type="button">Stop all</button><input id="runner-search" type="search" placeholder="Find a runner…" aria-label="Find a runner"><select id="runner-filter" aria-label="Filter runners"><option value="all">All statuses</option><option value="active">Active</option><option value="idle">Listening</option><option value="attention">Needs attention</option></select><select id="runner-sort" aria-label="Sort runners"><option value="attention">Active / issues first</option><option value="name">Project A–Z</option><option value="cpu">Highest CPU</option><option value="ram">Highest memory</option></select></div></div>
+<div class="table-wrap"><table class="runner-table"><thead><tr><th scope="col">Project / runner</th><th scope="col">Local</th><th scope="col">GitHub</th><th scope="col">Current job</th><th scope="col" class="number">CPU %</th><th scope="col" class="number">RSS MB</th><th scope="col" class="number">Queued</th><th scope="col">Last result</th><th scope="col">Service</th><th scope="col">Details</th></tr></thead><tbody id="runners"><tr><td colspan="10" class="empty">Connecting…</td></tr></tbody></table></div><div id="runner-detail" class="detail-panel" hidden></div></section>
 <nav id="extension-tabs" class="ext-tabs" aria-label="Additional monitoring views"></nav><section id="extensions"></section>
 <div class="foot">CPU is summed process CPU (% of one core); RSS may include shared pages. Queues are repository-wide workflow counts, not runner assignments. History is locally observed, not all GitHub runs. Listening does not guarantee GitHub connectivity. Localhost only · management is opt-in.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return (Math.floor(s/3600)?Math.floor(s/3600)+'h ':'')+Math.floor(s%3600/60)+'m '+s%60+'s'};
@@ -593,6 +674,9 @@ function renderTable(d){
     const active=document.activeElement,focusKey=active?.dataset?.focusKey;
     const rs=filteredRunners(d),parent=$('runners');$('runner-count').textContent=rs.length+' / '+(d.runners||[]).length;
     parent.replaceChildren();
+    const managed=(d.runners||[]).filter(r=>r.local&&r.manageable);
+    $('start-all').disabled=!managed.some(r=>r.status==='Stopped')||!!window.runnerControlPending?.();
+    $('stop-all').disabled=!managed.some(r=>r.status==='Listening'&&r.github==='Idle')||!!window.runnerControlPending?.();
     for(const r of rs){
         const tr=add(parent,'tr',undefined,r.status==='Active'?'active-row':attention(r)?'problem-row':'');
         const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');
@@ -601,13 +685,15 @@ function renderTable(d){
         const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');
         add(tr,'td',r.cpu==null?'—':fmt(r.cpu),'number');add(tr,'td',fmt(r.ram),'number');add(tr,'td',fmt(r.queued),'number');
         const j=recent(r),last=add(tr,'td',undefined,'last-result');add(last,'span',j?.result||'—',j?.result?'status '+j.result:'muted');if(j){add(last,'span',duration(j.duration),'secondary');last.title=j.name+' · '+clock(j.finished)}
+        const controls=add(tr,'td');if(r.manageable&&window.runnerControls)window.runnerControls(controls,r,true);else add(controls,'span','—','muted');
         const b=add(add(tr,'td'),'button',selectedRunner===r.id?'Hide':'View','detail-toggle');b.dataset.focusKey=r.id;b.setAttribute('aria-expanded',String(selectedRunner===r.id));b.setAttribute('aria-controls','runner-detail');b.setAttribute('aria-label',(selectedRunner===r.id?'Hide':'View')+' details for '+titleFor(r));b.onclick=()=>{selectedRunner=selectedRunner===r.id?null:r.id;redraw();if(selectedRunner)$('runner-detail').scrollIntoView({block:'nearest'})};
     }
-    if(!rs.length){const cell=add(add(parent,'tr'),'td','No runners match the current filters.','empty');cell.colSpan=9}
+    if(!rs.length){const cell=add(add(parent,'tr'),'td','No runners match the current filters.','empty');cell.colSpan=10}
     renderDetails(d,rs);
     if(focusKey){const target=[...document.querySelectorAll('[data-focus-key]')].find(e=>e.dataset.focusKey===focusKey);if(target&&!target.disabled)target.focus({preventScroll:true})}
 }
 function redraw(){if(lastData)renderTable(lastData)}
+$('start-all').onclick=()=>window.runnerBulkControl?.('start');$('stop-all').onclick=()=>window.runnerBulkControl?.('stop');
 for(const id of ['runner-search','runner-filter','runner-sort'])$(id).addEventListener(id==='runner-search'?'input':'change',redraw);
 async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();render(data);window.runnerExtras?.(data)}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}
 window.addEventListener('DOMContentLoaded',()=>{refresh();setInterval(refresh,2000)});
@@ -707,6 +793,8 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
             elif path.path == '/api/status':
                 self.respond(monitor.snapshot)
+            elif path.path == '/api/storage':
+                self.respond(monitor.storage.get())
             elif path.path == '/api/history':
                 hours = 168 if parse_qs(path.query).get('hours') == ['168'] else 24
                 self.respond(monitor.history.report(hours))
@@ -714,7 +802,7 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy'):
+            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy', '/api/storage'):
                 self.send_error(403)
                 return
             origin = self.headers.get('Origin')
@@ -729,7 +817,9 @@ def make_handler(monitor, port, token, metrics_only=False):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('Invalid body')
-                if self.path == '/api/ci-policy':
+                if self.path == '/api/storage':
+                    self.respond(monitor.storage_action(data))
+                elif self.path == '/api/ci-policy':
                     workers = monitor.set_workers(data.get('workers'))
                     self.respond({'workers': workers, 'message': 'Applies to the next guarded build'})
                 else:
@@ -762,6 +852,7 @@ def main():
                                           make_handler(monitor, args.summary_port, token, True))
             servers.append(metrics)
         threading.Thread(target=monitor.local_loop, daemon=True).start()
+        threading.Thread(target=monitor.storage_loop, daemon=True).start()
         for alias in args.remote:
             threading.Thread(target=monitor.remote_loop, args=(alias,), daemon=True).start()
         if monitor.gh:

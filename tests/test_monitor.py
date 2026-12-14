@@ -259,7 +259,26 @@ class ManagementTests(unittest.TestCase):
             execute.assert_not_called()
             mf.manage_agent(info, "restart", False, home, execute)
             self.assertEqual([c.args[0][1] for c in execute.call_args_list],
-                             ["print", "bootout", "bootstrap"])
+                             ["print", "bootout", "enable", "bootstrap"])
+
+
+    def test_stop_is_persistent_and_start_enables_service(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            label = "actions.runner.owner.repo.runner"
+            plist = home / "Library/LaunchAgents" / (label + ".plist")
+            plist.parent.mkdir(parents=True)
+            plist.write_text("fixture")
+            info = {"label": label, "plist": str(plist)}
+            execute = Mock(return_value=(0, ""))
+            mf.manage_agent(info, "stop", False, home, execute)
+            self.assertEqual([c.args[0][1] for c in execute.call_args_list],
+                             ["print", "disable", "bootout"])
+            execute.reset_mock()
+            execute.side_effect = [(1, ""), (0, ""), (0, "")]
+            mf.manage_agent(info, "start", False, home, execute)
+            self.assertEqual([c.args[0][1] for c in execute.call_args_list],
+                             ["print", "enable", "bootstrap"])
 
 
 class HTTPTests(unittest.TestCase):
@@ -300,6 +319,17 @@ class HTTPTests(unittest.TestCase):
                    "Content-Type": "application/json"}
         self.assertEqual(self.request(port, "POST", "/api/control", headers, '{"id":"r","action":"start"}')[0], 200)
         self.monitor.control.assert_called_once_with("r", "start")
+
+    def test_storage_management_requires_csrf(self):
+        port = self.server()
+        self.monitor.storage.get.return_value = {"runners": []}
+        self.monitor.storage_action.return_value = {"message": "Queued"}
+        self.assertEqual(self.request(port, "GET", "/api/storage")[0], 200)
+        self.assertEqual(self.request(port, "POST", "/api/storage", body="{}")[0], 403)
+        headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token",
+                   "Content-Type": "application/json"}
+        self.assertEqual(self.request(port, "POST", "/api/storage", headers, '{"action":"cleanup"}')[0], 200)
+        self.monitor.storage_action.assert_called_once_with({"action": "cleanup"})
 
     def test_metrics_port_only_serves_summary(self):
         port = self.server(True)

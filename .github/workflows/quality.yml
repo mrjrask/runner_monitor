@@ -25,7 +25,7 @@ jobs:
           python-version: '3.11'
       - name: Python and shell syntax
         run: |
-          python -m compileall -q runner_monitor.py monitor_features.py install.py ci_guard.py host_metrics.py register_runners.py tests
+          python -m compileall -q runner_monitor.py monitor_features.py install.py ci_guard.py host_metrics.py register_runners.py storage_manager.py tests
           bash -n install.sh
           bash -n uninstall.sh
       - name: JavaScript syntax
@@ -61,7 +61,7 @@ jobs:
 
   dashboard-browser:
     name: Compact dashboard browser smoke test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5

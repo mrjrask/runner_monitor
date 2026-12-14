@@ -202,12 +202,21 @@ def manage_agent(info, action, busy, home=None, execute=run):
     target = domain + "/" + label
     code, _ = execute(["/bin/launchctl", "print", target])
     loaded = code == 0
+    if action == "stop":
+        code, _ = execute(["/bin/launchctl", "disable", target])
+        if code:
+            raise RuntimeError("launchctl disable failed")
     if action in ("stop", "restart") and loaded:
         code, _ = execute(["/bin/launchctl", "bootout", target])
         if code:
+            if action == "stop":
+                execute(["/bin/launchctl", "enable", target])
             raise RuntimeError("launchctl bootout failed")
         loaded = False
     if action in ("start", "restart"):
+        code, _ = execute(["/bin/launchctl", "enable", target])
+        if code:
+            raise RuntimeError("launchctl enable failed")
         argv = ["/bin/launchctl", "kickstart", target] if loaded else [
             "/bin/launchctl", "bootstrap", domain, str(plist)]
         code, _ = execute(argv)

@@ -87,7 +87,7 @@
         for (const disk of h.disks || []) {
             const metric = append(hardwareList, 'div', undefined, 'host-metric disk');
             append(metric, 'small', 'Disk free · ' + disk.path);
-            append(metric, 'strong', disk.free_gib + ' / ' + disk.total_gib + ' GiB', disk.free_gib < 10 ? 'Failed' : disk.free_gib < 25 ? 'Unknown' : '');
+            append(metric, 'strong', disk.free_gib + ' / ' + disk.total_gib + ' GiB', disk.free_gib < (data.storage_policy?.min_free_gib ?? 10) ? 'Failed' : disk.free_gib < (data.storage_policy?.low_free_gib ?? 25) ? 'Unknown' : '');
         }
         if (!(h.disks || []).length) {
             const metric=append(hardwareList,'div',undefined,'host-metric disk');
@@ -101,6 +101,112 @@
             workerSave.disabled = !p.manageable || policySaving;
             policyText.textContent = 'One build slot · 1–' + p.max_workers + ' workers · applies to future guarded builds, not a hard CPU limit.';
         }
+    }
+    const storage = section('Runner storage management');
+    const storageSummary = append(storage,'p','Collecting storage inventory…','muted');
+    const storageControls = append(storage,'div',undefined,'controls');
+    const cleanupButton = append(storageControls,'button','Clean all idle runner caches');
+    const storageNotice = append(storage,'p','','notice');
+    storageNotice.setAttribute('role','status');
+    const storageForm = append(storage,'div',undefined,'controls');
+    const storageInputs = {};
+    for(const [key,label,min,max] of [
+        ['low_free_gib','Low-space warning (GiB)',10,10000],
+        ['min_free_gib','Minimum build space (GiB)',10,10000],
+        ['idle_minutes','Idle before auto-clean (min)',5,1440],
+        ['log_retention_days','Diagnostic retention (days)',1,365]]) {
+        const group = append(storageForm,'label',label+' ');
+        const input = append(group,'input');
+        input.type='number';input.min=min;input.max=max;input.step=1;input.style.width='6em';
+        storageInputs[key]=input;
+    }
+    const autoLabel=append(storageForm,'label');
+    const auto=append(autoLabel,'input');auto.type='checkbox';
+    append(autoLabel,'span',' Automatic idle cleanup');
+    storageInputs.auto_cleanup=auto;
+    const storageSave=append(storageForm,'button','Save storage settings');
+    const storageTable=append(storage,'div',undefined,'table-wrap');
+    const storageChart=append(storage,'div');
+    const cleanupHistory=append(storage,'div',undefined,'table-wrap');
+    let storageDirty=false,storageBusy=false,storageLast=0,storageFetching=false;
+    for(const input of Object.values(storageInputs)) input.oninput=()=>{storageDirty=true};
+    const gib=n=>n==null?'—':(n/1073741824).toFixed(2)+' GiB';
+    async function storagePost(body) {
+        if(storageBusy)return;
+        storageBusy=true;cleanupButton.disabled=true;storageSave.disabled=true;
+        try {
+            const response=await fetch('/api/storage',{method:'POST',headers:{
+                'Content-Type':'application/json',
+                'X-Runner-Control':document.querySelector('meta[name=control-token]').content},
+                body:JSON.stringify(body)});
+            const data=await response.json();
+            if(!response.ok)throw Error(data.message||'Storage request failed');
+            storageNotice.textContent=data.message;
+            if(body.action==='settings')storageDirty=false;
+        } catch(e){storageNotice.textContent=e.message}
+        finally{storageBusy=false;storageLast=0;refreshStorage(true)}
+    }
+    cleanupButton.onclick=()=>{
+        if(confirm('Clean verified disabled/stopped runner build caches and expired diagnostic logs? Online runners clean their caches in CI. No simulator data will be deleted.'))
+            storagePost({action:'cleanup'});
+    };
+    storageSave.onclick=()=>{
+        const settings={};
+        for(const [key,input] of Object.entries(storageInputs)) {
+            if(input.type==='checkbox')settings[key]=input.checked;
+            else {
+                const n=Number(input.value);
+                if(!Number.isInteger(n)||n<Number(input.min)||n>Number(input.max)){
+                    storageNotice.textContent='Enter valid storage settings.';return;
+                }
+                settings[key]=n;
+            }
+        }
+        storagePost({action:'settings',settings});
+    };
+    async function refreshStorage(force=false) {
+        if(storageFetching||(!force&&Date.now()-storageLast<15000))return;
+        storageFetching=true;
+        try {
+            const response=await fetch('/api/storage',{cache:'no-store'});
+            if(!response.ok)throw Error('Storage inventory unavailable');
+            const data=await response.json();
+            storageLast=Date.now();
+            const p=data.policy||{};
+            const manageable=!!latest.ci_policy?.manageable;
+            if(!storageDirty&&!storageBusy)for(const [key,input] of Object.entries(storageInputs)){
+                if(input.type==='checkbox')input.checked=!!p[key];
+                else if(p[key]!=null)input.value=p[key];
+            }
+            for(const input of Object.values(storageInputs))input.disabled=!manageable||storageBusy;
+            cleanupButton.disabled=!manageable||storageBusy;
+            storageSave.disabled=!manageable||storageBusy;
+            storageSummary.textContent='Internal free: '+gib(data.free_bytes)+' · Estimated recovered by CI and idle cleanup: '+gib(data.recovered_bytes)+' · Updated: '+fmtTime(data.updated)+' · '+(data.message||'');
+            storageSummary.className=data.low_storage?'warning':'muted';
+            storageTable.replaceChildren();
+            const table=append(storageTable,'table',undefined,'data-table');
+            const head=append(append(table,'thead'),'tr');
+            for(const title of ['Repository','Installation total','Checkout','Candidate caches','Diagnostic logs','Cleanup eligibility'])append(head,'th',title);
+            const body=append(table,'tbody');
+            for(const row of data.runners||[]){
+                const tr=append(body,'tr');
+                for(const v of [row.project,gib(row.total_bytes),gib(row.workspace_bytes),gib(row.cache_bytes),gib(row.log_bytes),row.eligible?'Verified workspace':'Unverified / not yet built'])append(tr,'td',v);
+            }
+            append(storageTable,'p','Allocated size estimates; direct idle cleanup requires stopped/disabled services. Online CI cleans its own caches. Cache sizes may include protected files.','muted');
+            storageChart.replaceChildren();
+            const points=(data.history||[]).map(p=>({stamp:p.stamp,free:p.free_bytes/1073741824,cache:p.cache_bytes==null?null:p.cache_bytes/1073741824}));
+            if(points.length){
+                append(storageChart,'h3','Internal free space and candidate caches');
+                const plots=append(storageChart,'div',undefined,'plot-grid');
+                chart(plots,points,'free','#70aafa','Free GiB',Math.max(10,Math.ceil(Math.max(...points.map(p=>p.free))/10)*10),168);
+                chart(plots,points,'cache','#49d59a','Cache GiB',Math.max(1,Math.ceil(Math.max(...points.map(p=>p.cache||0)))),168);
+            }
+            cleanupHistory.replaceChildren();
+            append(cleanupHistory,'h3','Recent cleanup results');
+            for(const event of data.events||[])append(cleanupHistory,'p',fmtTime(event.stamp)+' · '+event.project+' · '+(event.source||'Maintenance')+' · '+gib(event.recovered_bytes)+' recovered (estimate) · '+event.result);
+            if(!(data.events||[]).length)append(cleanupHistory,'p','No cleanup events recorded yet.','muted');
+        }catch(e){storageNotice.textContent=e.message}
+        finally{storageFetching=false}
     }
     const hosts = section('Remote hosts');
     const hostList = append(hosts, 'div');
@@ -128,7 +234,7 @@
     let hours = 24, lastHistory = 0, fetching = false, latest = {runners: []}, report = null, pending = false;
     const fmtTime = t => t ? new Date(t * 1000).toLocaleString() : '—';
     const dur = s => s == null || !Number.isFinite(s) ? '—' : Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
-    const views = [['jobs','Completed jobs',history],['stats','Statistics',stats],['charts','Workload charts',historical],['queue','Queue',queue],['alerts','Alerts',alerts],['hosts','Remote hosts',hosts]];
+    const views = [['jobs','Completed jobs',history],['stats','Statistics',stats],['charts','Workload charts',historical],['queue','Queue',queue],['alerts','Alerts',alerts],['hosts','Remote hosts',hosts],['storage','Storage',storage]];
     let selectedView = 'jobs';
     const viewButtons = new Map();
     function selectView(key) {
@@ -137,6 +243,7 @@
             panel.hidden = id !== key;
             viewButtons.get(id).setAttribute('aria-pressed',String(id===key));
         }
+        if(key==='storage')refreshStorage(true);
         if(['jobs','stats','charts','alerts'].includes(key)) {
             const panel=views.find(v=>v[0]===key)[2];
             panel.insertBefore(range,panel.children[1]||null);
@@ -155,7 +262,7 @@
     }
     history.insertBefore(range,history.children[1]||null);
 
-    function chart(parent, points, metric, color, label, max) {
+    function chart(parent, points, metric, color, label, max, chartHours=hours) {
         const wrap = append(parent, 'div', undefined, 'plot');
         append(wrap, 'small', label + ' · scale 0–' + max);
         const ns = 'http://www.w3.org/2000/svg';
@@ -163,11 +270,11 @@
         svg.setAttribute('viewBox', '0 0 600 110');
         svg.setAttribute('preserveAspectRatio', 'none');
         svg.setAttribute('role', 'img');
-        svg.setAttribute('aria-label', label + ' over ' + hours + ' hours');
+        svg.setAttribute('aria-label', label + ' over ' + chartHours + ' hours');
         wrap.append(svg);
         const end = Date.now() / 1000;
-        const start = end - hours * 3600;
-        const gap = hours === 24 ? 300 : 1800;
+        const start = end - chartHours * 3600;
+        const gap = chartHours === 24 ? 300 : 1800;
         let segment = [], last = null;
         const flush = () => {
             if (!segment.length) return;
@@ -285,30 +392,32 @@
     week.onclick = () => setRange(168);
 
     async function control(r, action) {
-        if (pending || !confirm(action + ' ' + (r.display_name || r.name) + '? Active jobs will be refused when detected. A job may arrive concurrently.')) return;
-        pending = true;
-        notice.textContent = 'Requesting ' + action + '…';
+        const bulk=r===null, target=bulk?'all local runner services':(r.display_name||r.name);
+        if (pending) return;
+        if (action!=='start' && !confirm(action.toUpperCase()+' '+target+'? Active or unknown jobs are skipped. A job may arrive concurrently; stopped services stay disabled until started.')) return;
+        if (action==='start' && bulk && !confirm('Start all manageable local runner services?')) return;
+        pending=true;
+        notice.textContent='Requesting '+action+' for '+target+'…';
+        window.redraw?.();
         try {
-            const response = await fetch('/api/control', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json', 'X-Runner-Control': document.querySelector('meta[name=control-token]').content},
-                body: JSON.stringify({id: r.id, action})
-            });
-            const data = await response.json();
-            notice.textContent = data.message;
-        } catch (e) {
-            notice.textContent = 'Management request failed: ' + e.message;
-        } finally {
-            pending = false;
-            window.redraw?.();
-        }
+            const response=await fetch('/api/control',{method:'POST',
+                headers:{'Content-Type':'application/json','X-Runner-Control':document.querySelector('meta[name=control-token]').content},
+                body:JSON.stringify({id:bulk?'all':r.id,action})});
+            const data=await response.json();
+            notice.textContent=data.message||(response.ok?'Request completed':'Request failed');
+        }catch(e){notice.textContent='Management request failed: '+e.message}
+        finally{pending=false;window.redraw?.()}
     }
-    window.runnerControls = (parent,r) => {
-        const group = append(parent, 'div', undefined, 'controls');
-        for (const action of ['start','stop','restart']) {
+    window.runnerControlPending=()=>pending;
+    window.runnerBulkControl=action=>control(null,action);
+    window.runnerControls=(parent,r,compact=false)=>{
+        const group=append(parent,'div',undefined,'controls');
+        if(compact)group.style.cssText='margin:0;flex-wrap:nowrap';
+        for(const action of (compact?['start','stop']:['start','stop','restart'])){
             const b=append(group,'button',action[0].toUpperCase()+action.slice(1));
-            b.dataset.focusKey='control-'+r.id+'-'+action;
-            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github==='Active');
+            b.dataset.focusKey='control-'+r.id+'-'+action+(compact?'-row':'');
+            if(compact)b.setAttribute('aria-label',action+' '+(r.project||r.name));
+            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github!=='Idle');
             b.onclick=()=>control(r,action);
         }
     };
@@ -316,6 +425,7 @@
     window.runnerExtras = data => {
         latest = data;
         renderHardware(data);
+        if(selectedView==='storage')refreshStorage();
         hostList.replaceChildren();
         if (!(data.hosts || []).length) append(hostList, 'p', 'No remote SSH hosts configured.', 'muted');
         for (const h of data.hosts || []) {
