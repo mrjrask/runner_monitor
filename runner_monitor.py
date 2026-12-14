@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import tempfile
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,9 +22,12 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
 from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
+from host_metrics import host_metrics
+from ci_guard import worker_count
 
 CONFIG_DIR = Path.home() / '.config/runner-monitor'
 STATE_DIR = Path.home() / '.local/state/runner-monitor'
+POLICY_FILE = CONFIG_DIR / 'ci-policy.json'
 
 HOME = Path.home()
 EVENT = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*Z:\s*(?:Running job:\s*(.*)|Job (.*?) completed with result:\s*(\w+)|Listening for Jobs)', re.I)
@@ -401,6 +405,25 @@ def local_snapshot(args):
             'message': '' if runners else 'No local runners found. Use --root to specify an installation or its parent.'}
 
 
+def save_workers(value, path=None, cores=None):
+    cores = max(1, cores or os.cpu_count() or 1)
+    if type(value) is not int or not 1 <= value <= cores:
+        raise ValueError(f'Workers must be an integer between 1 and {cores}')
+    path = path or POLICY_FILE
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Atomic replace prevents a waiting job from reading a partial setting.
+    fd, tmp = tempfile.mkstemp(prefix='.ci-policy-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump({'workers': value}, handle)
+            handle.write('\n')
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return value
+
+
 class Monitor:
     def __init__(self, args):
         self.args = args
@@ -412,12 +435,15 @@ class Monitor:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.control_lock = threading.Lock()
+        self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
 
     def local_loop(self):
         while not self.stop.is_set():
             try:
                 local = local_snapshot(self.args)
+                if time.time() - self.metrics.get('updated', 0) >= 15:
+                    self.metrics = host_metrics([r['path'] for r in local['runners']])
                 with self.lock:
                     self.local = local['runners']
                     runners = [dict(r) for r in self.local]
@@ -428,7 +454,11 @@ class Monitor:
                     for r in runners:
                         r.update(self.api.get(r['id'], {}))
                     self.snapshot = {**local, 'runners': runners, 'hosts': hosts,
-                                     'github_enabled': bool(self.gh), 'github_requested': self.args.github}
+                                     'github_enabled': bool(self.gh), 'github_requested': self.args.github,
+                                     'host_metrics': self.metrics,
+                                     'ci_policy': {'workers': worker_count(POLICY_FILE),
+                                                   'max_workers': os.cpu_count() or 1,
+                                                   'manageable': self.args.manage}}
                 notices = self.history.record(runners)
                 if self.args.notify and platform.system() == 'Darwin':
                     for notice in notices:
@@ -477,6 +507,11 @@ class Monitor:
             with self.lock:
                 self.api = new
             self.stop.wait(60)
+
+    def set_workers(self, value):
+        if not self.args.manage:
+            raise ValueError('CI management is disabled; enable --manage')
+        return save_workers(value)
 
     def control(self, key, action):
         if not self.args.manage or platform.system() != 'Darwin':
@@ -602,7 +637,7 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or not self.allowed() or self.path != '/api/control':
+            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy'):
                 self.send_error(403)
                 return
             origin = self.headers.get('Origin')
@@ -617,8 +652,12 @@ def make_handler(monitor, port, token, metrics_only=False):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('Invalid body')
-                result = monitor.control(data.get('id'), data.get('action'))
-                self.respond({'message': result})
+                if self.path == '/api/ci-policy':
+                    workers = monitor.set_workers(data.get('workers'))
+                    self.respond({'workers': workers, 'message': 'Applies to the next guarded build'})
+                else:
+                    result = monitor.control(data.get('id'), data.get('action'))
+                    self.respond({'message': result})
             except (ValueError, RuntimeError, OSError) as exc:
                 self.respond({'message': str(exc)}, 409)
 

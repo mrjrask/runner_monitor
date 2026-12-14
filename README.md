@@ -158,3 +158,31 @@ bash -n uninstall.sh
 CI checks syntax and runs unit/HTTP integration tests on GitHub-hosted macOS and Ubuntu with Python 3.10 and 3.13. The repository is public, so standard hosted CI is free and avoids executing outside PR code on private runner machines. See [GitHub billing](https://docs.github.com/en/actions/concepts/billing-and-usage) and [self-hosted runner security](https://docs.github.com/en/actions/reference/security/secure-use).
 
 The process collector does not read runner credentials or expose process command lines. GitHub integration uses the current user's authenticated gh CLI and read-only API requests; the relevant runner and Actions permissions are required. Queue totals are repository-wide workflow runs, not a guarantee that a specific runner will receive a job. Local process status is not proof of GitHub connectivity. The dashboard is designed for a personal trusted machine, not as a multi-tenant or Internet-facing service.
+
+
+## Shared Mac CI infrastructure
+
+The companion `ci_guard.py` is also vendored in participating private repositories. It serializes guarded builds across the same macOS account with a kernel file lock at `~/.local/share/ci-host-locks/ci-build.lock`. It waits up to 30 minutes; workflow timeouts include this wait. Never delete the lock file while builds are running. This is cooperative scheduling, not a limit on unrelated applications or workflows that do not use the guard.
+
+The guard checks the checkout, internal home volume and runner temporary volume for at least 10 GiB free before starting the build. It cleans only explicitly allowlisted Git-ignored build directories inside the CI checkout before and after the guarded command. It does not delete simulator devices, Xcode archives, global caches or personal files. Forced termination may leave artifacts until the next guarded job. Logs outside the allowlist are retained until the repository's normal checkout cleanup.
+
+The dashboard's **CI workload settings** allow an administrator using the local monitor with `--manage` to set a worker count (default four, capped at logical CPUs). The count is persisted in `~/.config/runner-monitor/ci-policy.json` and loaded after acquiring the build lock. Participating workflows pass it to pytest-xdist, SwiftPM and Xcode build parallelism. This is not OS-level CPU affinity and does not change a running job. Simulator tests may deliberately use serial execution to avoid clones. Host statistics are sampled every 15 seconds or later and include CPU, memory estimates, available space for runner volumes, uptime and available thermal readings. CPU temperature is shown as unavailable if no compatible unprivileged sensor is installed.
+
+## Register additional private runners
+
+From this checkout, with GitHub CLI authenticated, run:
+
+```bash
+python3 register_runners.py apex hockey ironline riptide ski --configure-monitor
+```
+
+The utility checks admin access and private visibility, downloads the official ARM64 runner release once, and registers each new runner with a unique directory, name and repository label. Existing registrations are not replaced, and nonempty unregistered directories are refused. It requires 25 GiB free by default on the internal and destination volumes and rechecks before each installation. A failed registration may leave a directory requiring manual inspection. Only successful complete invocations update the monitor with the new mappings.
+
+For a mounted APFS external SSD named CI-SSD:
+
+```bash
+python3 register_runners.py apex --base "/Volumes/CI-SSD/github-runners" --configure-monitor
+```
+
+Choose your actual volume name. The whole new runner and its checkout/work directory will reside on the external drive; simulator data and system temporary storage may remain internal. The utility refuses a missing mount. Keep the drive connected while the service runs. Existing runners are never moved automatically.
+

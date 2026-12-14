@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 LABEL = "com.mrjrask.runner-monitor"
-FILES = ("runner_monitor.py", "monitor_features.py", "dashboard.js", "install.py", "install.sh", "uninstall.sh")
+FILES = ("runner_monitor.py", "monitor_features.py", "dashboard.js", "install.py", "install.sh", "uninstall.sh", "ci_guard.py", "host_metrics.py", "register_runners.py")
 SOURCE = Path(__file__).resolve().parent
 
 

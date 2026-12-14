@@ -25,7 +25,7 @@ jobs:
           python-version: '3.11'
       - name: Python and shell syntax
         run: |
-          python -m compileall -q runner_monitor.py monitor_features.py install.py tests
+          python -m compileall -q runner_monitor.py monitor_features.py install.py ci_guard.py host_metrics.py register_runners.py tests
           bash -n install.sh
           bash -n uninstall.sh
       - name: JavaScript syntax
