@@ -16,6 +16,16 @@ import runner_monitor as rm
 
 
 class RunnerTests(unittest.TestCase):
+    def test_runner_display_name(self):
+        for name, host, project, dedicated, expected in [
+            ("emm5pro", "emm5pro.local", "mrjrask/desk_display", True, "emm5pro-desk_display"),
+            ("emm5pro-color", "emm5pro.local", "mrjrask/color", True, "emm5pro-color"),
+            ("custom", "emm5pro.local", "mrjrask/color", True, "custom"),
+            ("emm5pro", "emm5pro.local", "mrjrask (organization)", False, "emm5pro"),
+        ]:
+            with self.subTest(name=name, project=project):
+                self.assertEqual(rm.runner_display_name(name, host, project, dedicated), expected)
+
     def test_discovery_reads_only_configured_runner(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
