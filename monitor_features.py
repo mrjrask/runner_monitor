@@ -98,6 +98,14 @@ class History:
                 if state != "Unknown" and r.get("cpu") is not None:
                     db.execute("INSERT OR IGNORE INTO samples VALUES (?,?,?,?,?)",
                                (key, bucket, r["cpu"], r["ram"], int(r["status"] == "Active")))
+                # An explicitly mapped dedicated runner may have earlier rows
+                # that were captured before project detection was implemented.
+                if r.get("explicit_project") and r.get("repository_scoped"):
+                    db.execute("""
+                        UPDATE jobs SET project=?, scope=?
+                        WHERE runner=? AND project IN ('Unknown project','')
+                          AND scope IN ('Unknown','')
+                        """, (r["project"], r["scope"], key))
                 for j in r.get("history", []):
                     project = j.get("project") or repository_project(r["scope"])
                     db.execute("""
