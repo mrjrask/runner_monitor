@@ -6,6 +6,8 @@ import argparse
 import fcntl
 import json
 import os
+import re
+import sqlite3
 import shutil
 import signal
 import subprocess
@@ -60,6 +62,64 @@ def clean(root, attempts=4):
                 print(f"::warning::CI cache cleanup deferred for {relative}: {reason}; "
                       "the next guarded build will retry", flush=True)
                 complete = False
+    return complete
+
+
+def allocated_cache_bytes(root):
+    """Estimate allocated bytes in the same allowlisted directories as clean()."""
+    total = 0
+    try:
+        for relative in CACHE_PATHS:
+            path = root / relative
+            if path.resolve() != path or not path.exists():
+                continue
+            result = subprocess.run(["du", "-skx", str(path)], capture_output=True,
+                                    text=True, timeout=45)
+            if result.returncode:
+                return None
+            total += int(result.stdout.split()[0]) * 1024
+        return total
+    except (OSError, ValueError, IndexError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+
+
+def record_cleanup(directory, project, recovered, result):
+    """Keep bounded event history and a persistent aggregate outside the checkout."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with sqlite3.connect(directory / "cleanup.sqlite3", timeout=5) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS cleanup_events(
+                id INTEGER PRIMARY KEY, stamp INTEGER, project TEXT,
+                recovered INTEGER, result TEXT);
+            CREATE TABLE IF NOT EXISTS cleanup_totals(
+                project TEXT PRIMARY KEY, recovered INTEGER NOT NULL);
+        """)
+        stamp = int(time.time())
+        db.execute("INSERT INTO cleanup_events(stamp,project,recovered,result) VALUES(?,?,?,?)",
+                   (stamp, project, recovered, result))
+        db.execute("""INSERT INTO cleanup_totals(project,recovered) VALUES(?,?)
+                      ON CONFLICT(project) DO UPDATE SET recovered=recovered+excluded.recovered""",
+                   (project, recovered or 0))
+        db.execute("DELETE FROM cleanup_events WHERE stamp < ?", (stamp - 90 * 86400,))
+
+
+def measured_clean(root, lock_dir):
+    project = os.environ.get("GITHUB_REPOSITORY", "")
+    checkout = os.environ.get("GITHUB_WORKSPACE", "")
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or not checkout
+            or Path(checkout).resolve() != root
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", project)):
+        return clean(root)
+    before = allocated_cache_bytes(root)
+    complete = clean(root)
+    after = allocated_cache_bytes(root)
+    recovered = max(0, before - after) if before is not None and after is not None else None
+    if recovered is not None:
+        print(f"CI cache cleanup recovered approximately {recovered / GIB:.3f} GiB", flush=True)
+    try:
+        record_cleanup(lock_dir, project, recovered, "Complete" if complete else "Deferred")
+    except (OSError, sqlite3.Error):
+        print("::warning::Could not record CI cleanup statistics", flush=True)
     return complete
 
 
@@ -126,7 +186,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, interrupted)
             if cleanup:
-                clean(root)
+                measured_clean(root, lock_dir)
             require_space(root, max(minimum, configured_minimum()))
             # Child inherits the lock so abrupt termination of this wrapper
             # alone cannot permit a competing build while the child runs.
@@ -148,7 +208,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                     child.wait()
             try:
                 if cleanup:
-                    clean(root)
+                    measured_clean(root, lock_dir)
                     try:
                         print(f"CI free space after cleanup: {shutil.disk_usage(root).free / GIB:.1f} GiB",
                               flush=True)
