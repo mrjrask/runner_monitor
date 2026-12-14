@@ -30,13 +30,37 @@ def workspace():
     return root
 
 
-def clean(root):
+def clean(root, attempts=4):
+    """Best-effort scoped cleanup; retry transient Xcode writers.
+
+    A cleanup failure is visible as a warning, not a replacement for the
+    build's exit code. The subsequent storage preflight remains mandatory.
+    """
+    complete = True
     for relative in CACHE_PATHS:
         path = root / relative
-        # Never follow symlinks or delete outside the checkout.
-        if path.resolve() != path or not path.exists():
-            continue
-        subprocess.run(["git", "-C", str(root), "clean", "-fdX", "--", relative], check=True)
+        for attempt in range(attempts):
+            # Check on every retry; never traverse a symlink or a missing path.
+            try:
+                if path.resolve() != path or not path.exists():
+                    break
+                result = subprocess.run(
+                    ["git", "-C", str(root), "clean", "-fdX", "--", relative],
+                    capture_output=True, text=True, timeout=120)
+                if result.returncode == 0:
+                    print(f"CI cache cleanup: {relative}: complete", flush=True)
+                    break
+                reason = f"git clean exit {result.returncode}"
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                reason = type(exc).__name__
+            if attempt + 1 < attempts:
+                print(f"CI cache cleanup: {relative}: {reason}; retrying", flush=True)
+                time.sleep(2 ** attempt)
+            else:
+                print(f"::warning::CI cache cleanup deferred for {relative}: {reason}; "
+                      "the next guarded build will retry", flush=True)
+                complete = False
+    return complete
 
 
 def require_space(root, minimum):
@@ -114,6 +138,11 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             try:
                 if cleanup:
                     clean(root)
+                    try:
+                        print(f"CI free space after cleanup: {shutil.disk_usage(root).free / GIB:.1f} GiB",
+                              flush=True)
+                    except OSError:
+                        print("::warning::Could not measure post-cleanup disk space", flush=True)
             finally:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
