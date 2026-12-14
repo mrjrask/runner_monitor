@@ -20,6 +20,79 @@
         append(p, 'h2', title);
         return p;
     };
+    const hardware = section('Host resources');
+    const hardwareList = append(hardware, 'div');
+    const policy = section('CI workload settings');
+    const policyText = append(policy, 'p', 'Participating builds use one shared build slot. CPU workers apply to the next build, not currently running jobs.');
+    const policyRow = append(policy, 'div', undefined, 'controls');
+    const workerLabel = append(policyRow, 'label', 'Parallel test/build workers ');
+    const workerInput = append(workerLabel, 'input');
+    workerInput.type = 'number'; workerInput.min = '1'; workerInput.step = '1';
+    workerInput.style.cssText = 'width:6em;margin:0 8px;padding:6px';
+    const workerSave = append(policyRow, 'button', 'Save workers');
+    const policyNotice = append(policy, 'p', '', 'muted');
+    let policyDirty = false, policySaving = false;
+    workerInput.oninput = () => {policyDirty = true;};
+    workerSave.onclick = async () => {
+        if (policySaving) return;
+        const workers = Number(workerInput.value);
+        if (!Number.isInteger(workers) || workers < 1 || workers > Number(workerInput.max)) {
+            policyNotice.textContent = 'Enter a valid worker count.';
+            return;
+        }
+        policySaving = true;
+        workerSave.disabled = true;
+        try {
+            const response = await fetch('/api/ci-policy', {
+                method: 'POST', headers: {'Content-Type': 'application/json',
+                    'X-Runner-Control': document.querySelector('meta[name=control-token]').content},
+                body: JSON.stringify({workers})
+            });
+            const data = await response.json();
+            if (!response.ok) throw Error(data.message || 'Save failed');
+            workerInput.value = data.workers;
+            policyDirty = false;
+            policyNotice.textContent = data.message;
+        } catch (e) {
+            policyNotice.textContent = e.message;
+        } finally {
+            policySaving = false;
+            workerSave.disabled = !latest.ci_policy?.manageable;
+        }
+    };
+    function renderHardware(data) {
+        const h = data.host_metrics || {};
+        hardwareList.replaceChildren();
+        const value = (v, units) => v == null ? 'Unavailable' : v + units;
+        const items = [
+            ['System CPU', value(h.cpu_percent, '%')],
+            ['Memory total', value(h.memory_total_gib, ' GiB')],
+            ['Memory used (estimate)', value(h.memory_used_gib, ' GiB')],
+            ['Memory free / pressure indicator', value(h.memory_free_percent, '%')],
+            ['CPU temperature', value(h.temperature_c, ' °C')],
+            ['Thermal CPU speed limit', value(h.thermal_speed_limit_percent, '%')],
+            ['Uptime', h.uptime_seconds == null ? 'Unavailable' : Math.floor(h.uptime_seconds/86400) + 'd ' + Math.floor(h.uptime_seconds%86400/3600) + 'h']
+        ];
+        for (const [label, val] of items) {
+            const row = append(hardwareList, 'div', undefined, 'line');
+            append(row, 'span', label); append(row, 'strong', val);
+        }
+        for (const disk of h.disks || []) {
+            const row = append(hardwareList, 'div', undefined, 'line');
+            append(row, 'span', disk.path);
+            const text = disk.free_gib + ' / ' + disk.total_gib + ' GiB free';
+            append(row, 'strong', text, disk.free_gib < 10 ? 'Failed' : disk.free_gib < 25 ? 'Unknown' : '');
+        }
+        append(hardwareList, 'small', 'Temperature requires a supported read-only sensor utility. Memory estimates are not macOS Activity Monitor totals.');
+        const p = data.ci_policy;
+        if (p) {
+            workerInput.max = p.max_workers;
+            if (!policyDirty && !policySaving) workerInput.value = p.workers;
+            workerInput.disabled = !p.manageable || policySaving;
+            workerSave.disabled = !p.manageable || policySaving;
+            policyText.textContent = 'One shared CI build slot. Set 1–' + p.max_workers + ' workers for future guarded builds (not a hard CPU limit).';
+        }
+    }
     const hosts = section('Remote hosts');
     const hostList = append(hosts, 'div');
     const queue = section('Repository queue');
@@ -181,6 +254,7 @@
 
     window.runnerExtras = data => {
         latest = data;
+        renderHardware(data);
         hostList.replaceChildren();
         if (!(data.hosts || []).length) append(hostList, 'p', 'No remote SSH hosts configured.', 'muted');
         for (const h of data.hosts || []) {
