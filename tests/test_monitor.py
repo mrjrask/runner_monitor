@@ -93,17 +93,54 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(history[0]["result"], "Succeeded")
 
     def test_github_queue(self):
-        def fake(*args, **kwargs):
-            endpoint = args[-1]
+        def fake(gh, endpoint):
             if "/runners/" in endpoint:
-                return '{"status":"online","busy":false}'
-            return '{"total_count":2,"workflow_runs":[{"id":1,"name":"Quality","created_at":"2026-01-01T00:00:00Z","html_url":"https://github.com/a/b/actions/runs/1","status":"queued"}]}'
-        with patch.object(rm, "command", fake):
+                return {"status": "online", "busy": False}, None
+            return {"total_count": 2, "workflow_runs": [{"id": 1, "name": "Quality"}]}, None
+        with patch.object(rm, "github_api", fake):
             out = rm.gh_data({"gitHubUrl": "https://github.com/a/b", "agentId": 1}, {}, "/usr/bin/gh")
         self.assertEqual(out["github"], "Idle")
         self.assertEqual(out["queued"], 2)
         self.assertEqual(out["queue_runs"][0]["name"], "Quality")
-        self.assertEqual(rm.gh_data({"gitHubUrl": "https://example.org/a/b", "agentId": 1}, {}, "gh"), {})
+        self.assertIn("github_error", rm.gh_data({"gitHubUrl": "https://example.org/a/b", "agentId": 1}, {}, "gh"))
+
+    def test_github_queue_independent_of_runner_permissions(self):
+        def fake(gh, endpoint):
+            if "/runners/" in endpoint:
+                return None, "HTTP 403: insufficient permissions"
+            return {"total_count": 0, "workflow_runs": []}, None
+        with patch.object(rm, "github_api", fake):
+            out = rm.gh_data({"gitHubUrl": "https://github.com/a/b", "agentId": 1}, {}, "gh")
+        self.assertEqual(out["github"], "Unavailable")
+        self.assertIn("403", out["github_error"])
+        self.assertEqual(out["queued"], 0)
+        self.assertNotIn("queue_error", out)
+
+    def test_github_missing_runner_id_name_fallback(self):
+        def fake(gh, endpoint):
+            if "/runners?" in endpoint:
+                return {"runners": [{"name": "emm5pro", "status": "online", "busy": True}]}, None
+            return None, "HTTP 403: insufficient permissions"
+        with patch.object(rm, "github_api", fake):
+            out = rm.gh_data({"gitHubUrl": "https://github.com/a/b", "agentName": "emm5pro"}, {}, "gh")
+        self.assertEqual(out["github"], "Active")
+        self.assertIsNone(out["queued"])
+        self.assertIn("403", out["queue_error"])
+
+    def test_github_api_diagnostics_do_not_expose_stderr(self):
+        for stderr, expected in [
+            ("gh: Bad credentials (HTTP 401)", "Not authenticated"),
+            ("gh: Resource not accessible (HTTP 403)", "HTTP 403"),
+            ("gh: Not Found (HTTP 404)", "HTTP 404"),
+            ("gh: API rate limit exceeded (HTTP 403)", "rate limit"),
+            ("failed to access keychain", "Keychain"),
+        ]:
+            with self.subTest(stderr=stderr), patch.object(rm.subprocess, "run",
+                    return_value=Mock(returncode=1, stderr=stderr + " secret-fixture", stdout="")):
+                result, error = rm.github_api("gh", "user")
+                self.assertIsNone(result)
+                self.assertIn(expected, error)
+                self.assertNotIn("secret-fixture", error)
 
     def test_config(self):
         with tempfile.TemporaryDirectory() as d:
