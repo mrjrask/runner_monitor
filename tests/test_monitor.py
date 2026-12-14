@@ -28,6 +28,28 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(root.resolve(), rm.discover([]))
                 self.assertNotIn(fake.resolve(), rm.discover([]))
 
+    def test_project_identity_configuration_and_service_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            expected = ("https://github.com/mrjrask/desk_display", "mrjrask/desk_display", True)
+            for key in ("GitHubUrl", "githubUrl", "gitHubUrl"):
+                with self.subTest(key=key):
+                    self.assertEqual(rm.project_identity(root, {}, {key: expected[0]}), expected)
+            info = {"label": "actions.runner.mrjrask-desk_display.emm5pro"}
+            self.assertEqual(rm.project_identity(root, info, {"AgentName": "emm5pro"}), expected)
+            (root / ".service").write_text(info["label"] + ".service\n")
+            self.assertEqual(rm.project_identity(root, {}, {"agentName": "emm5pro"}), expected)
+            shared = rm.project_identity(root, info, {"GitHubUrl": "https://github.com/mrjrask"})
+            self.assertEqual(shared, ("https://github.com/mrjrask", "mrjrask (organization)", False))
+            ambiguous = rm.project_identity(root, {"label": "actions.runner.my-org-my-repo.emm5pro"},
+                                            {"agentName": "emm5pro"})
+            self.assertEqual(ambiguous[0], "Unknown")
+            self.assertFalse(ambiguous[2])
+            active, jobs = rm.annotate_jobs({"name": "test"}, [{"name": "build"}], expected[1], True)
+            self.assertEqual(active["project"], expected[1])
+            self.assertEqual(jobs[0]["project"], expected[1])
+            self.assertEqual(rm.annotate_jobs(None, jobs, shared[1], False)[1][0]["project"], "Unknown project")
+
     def test_process_tree(self):
         root = Path("/tmp/runner")
         rows = {
@@ -98,6 +120,32 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(len(report["alerts"]), 1)
             db.record([], now + 10 * mf.DAY)
             self.assertEqual(db.report(168, now + 10 * mf.DAY)["series"], {})
+
+    def test_job_history_project_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "history.sqlite3"
+            now = 1_800_000_000
+            # Recreate the original schema with two existing rows.
+            import sqlite3
+            with sqlite3.connect(path) as db:
+                db.execute("""CREATE TABLE jobs(runner TEXT, scope TEXT, name TEXT,
+                    finished REAL, result TEXT, duration REAL,
+                    PRIMARY KEY(runner,name,finished,result))""")
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)",
+                           ("r", "Unknown", "build", now - 30, "Succeeded", 10))
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)",
+                           ("s", "https://github.com/a/b", "test", now - 20, "Succeeded", 12))
+            history = mf.History(path)
+            self.assertEqual(history.report(24, now)["jobs"][0]["project"], "a/b")
+            runner = {"id": "r", "host": "mac", "name": "runner",
+                      "scope": "https://github.com/mrjrask/desk_display", "status": "Listening",
+                      "cpu": 0, "ram": 1, "history": [{"name": "build", "finished": now - 30,
+                      "result": "Succeeded", "duration": 10, "project": "mrjrask/desk_display"}]}
+            history.record([runner], now)
+            history.record([runner], now + 1)
+            jobs = history.report(24, now + 1)["jobs"]
+            self.assertEqual(len(jobs), 2)
+            self.assertEqual(jobs[1]["project"], "mrjrask/desk_display")
 
     def test_summary(self):
         self.assertEqual(mf.summary({"runners": [
