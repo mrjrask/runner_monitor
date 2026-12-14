@@ -1,0 +1,60 @@
+name: Quality
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Python and shell syntax
+        run: |
+          python -m compileall -q runner_monitor.py monitor_features.py install.py tests
+          bash -n install.sh
+          bash -n uninstall.sh
+      - name: JavaScript syntax
+        run: |
+          node --check dashboard.js
+          python -c 'import re,runner_monitor; print(re.search(r"<script>(.*?)</script>", runner_monitor.HTML, re.S).group(1))' > /tmp/runner-monitor-inline.js
+          node --check /tmp/runner-monitor-inline.js
+      - name: Example configuration syntax
+        run: python -m json.tool examples/config.example.json >/dev/null
+
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit and HTTP integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Read-only snapshot smoke test
+        run: |
+          python runner_monitor.py --snapshot --config "${{ runner.temp }}/no-monitor-config.json" > "${{ runner.temp }}/monitor-snapshot.json"
+          python -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1]))["runners"], list)' "${{ runner.temp }}/monitor-snapshot.json"
