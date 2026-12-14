@@ -1,0 +1,26 @@
+# Merge this group into Homepage services.yaml. Requires a tunnel or
+# a same-host Homepage instance that can reach the metrics listener.
+- Development:
+    - GitHub Actions:
+        icon: si-github
+        description: Self-hosted runner activity
+        widget:
+          type: customapi
+          url: http://127.0.0.1:8769/api/summary
+          refreshInterval: 10000
+          mappings:
+            - field: runners
+              label: Runners
+              format: number
+            - field: active
+              label: Active
+              format: number
+            - field: listening
+              label: Listening
+              format: number
+            - field: stopped
+              label: Stopped
+              format: number
+            - field: unknown
+              label: Unknown
+              format: number

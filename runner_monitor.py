@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only local GitHub Actions runner monitor for macOS (Python 3.10+)."""
+"""GitHub Actions runner dashboard for macOS and Linux (Python 3.10+)."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,8 @@ import datetime as dt
 import json
 import os
 import plistlib
+import platform
+import secrets
 import re
 import shutil
 import socket
@@ -16,7 +18,12 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
+
+from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
+
+CONFIG_DIR = Path.home() / '.config/runner-monitor'
+STATE_DIR = Path.home() / '.local/state/runner-monitor'
 
 HOME = Path.home()
 EVENT = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*Z:\s*(?:Running job:\s*(.*)|Job (.*?) completed with result:\s*(\w+)|Listening for Jobs)', re.I)
@@ -60,7 +67,7 @@ def discover(extra):
                 root = next((str(Path(a).parent) for a in args if a.endswith('/runsvc.sh')), None)
             if root:
                 add(Path(root), {'label': p.get('Label', path.stem), 'stdout': p.get('StandardOutPath'),
-                                 'system': directory.name == 'LaunchDaemons'})
+                                 'system': directory.name == 'LaunchDaemons', 'plist': str(path)})
     # Common personal installations; --root adds arbitrary locations.
     for pattern in ('actions-runner*', 'github-runners/*', 'runners/*', 'actions-runners/*', 'actions-runner*/*'):
         for root in HOME.glob(pattern):
@@ -70,6 +77,15 @@ def discover(extra):
         if root.is_dir():
             for marker in root.glob('*/.runner'):
                 add(marker.parent)
+    if platform.system() == 'Linux':
+        # The GitHub Linux runner writes the systemd unit name to .service.
+        for root, info in found.items():
+            try:
+                unit = (root / '.service').read_text().strip()
+            except OSError:
+                continue
+            if re.fullmatch(r'actions\.runner\.[A-Za-z0-9_.-]+\.service', unit):
+                info.update(label=unit, system=True, linux=True)
     return found
 
 
@@ -94,6 +110,9 @@ def service_pid(info):
     label = info.get('label')
     if not label:
         return None
+    if info.get('linux'):
+        output = command('systemctl', 'show', '--property=MainPID', '--value', label, timeout=3)
+        return int(output.strip()) if output and output.strip().isdigit() else None
     domains = ['system'] if info.get('system') else [f'gui/{os.getuid()}', f'user/{os.getuid()}']
     for domain in domains:
         output = command('/bin/launchctl', 'print', f'{domain}/{label}', timeout=3)
@@ -124,7 +143,12 @@ def runner_processes(root, info, rows):
         elif cmd in (str(root/'bin/Runner.Listener'), str(root/'bin/Runner.Worker')):
             roots.add(pid)
         elif re.match(r'^(?:\./)?(?:bin/)?Runner\.Listener(?:\s|$)', cmd):
-            cwd = command('/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn', timeout=2)
+            cwd = command('/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn', timeout=2) if platform.system() == 'Darwin' else None
+            if platform.system() == 'Linux':
+                try:
+                    cwd = 'n' + str(Path(f'/proc/{pid}/cwd').resolve(strict=True))
+                except OSError:
+                    cwd = None
             if cwd and any(line == 'n'+str(root) or line == 'n'+str(root/'bin') for line in cwd.splitlines()):
                 roots.add(pid)
     ids = descendants(rows, roots)
@@ -154,8 +178,11 @@ def events(root, info):
     history = []
     seen = set()
     matches = []
-    for path in dict.fromkeys(paths):
-        for m in EVENT.finditer(tail(path)):
+    texts = [tail(path) for path in dict.fromkeys(paths)]
+    if info.get('linux'):
+        texts.append(command('journalctl', '-u', info['label'], '-n', '500', '-o', 'cat', '--no-pager', timeout=4) or '')
+    for log in texts:
+        for m in EVENT.finditer(log):
             entry = m.groups()
             if entry not in seen:
                 seen.add(entry)
@@ -195,9 +222,38 @@ def gh_data(config, cache, gh):
     if isinstance(runner, dict):
         out['github'] = ('Active' if runner.get('busy') else 'Idle') if runner.get('status')=='online' else 'Offline'
     if len(scope)==2:
-        queue = get(f'{base}/actions/runs?status=queued&per_page=1')
+        queue = get(f'{base}/actions/runs?status=queued&per_page=30')
         out['queued'] = queue.get('total_count') if isinstance(queue, dict) else None
+        out['queue_runs'] = [
+            {k: run.get(k) for k in ('id', 'name', 'display_title', 'created_at', 'html_url', 'status')}
+            for run in (queue.get('workflow_runs', []) if isinstance(queue, dict) else [])
+        ]
     return out
+
+
+def local_snapshot(args):
+    rows = process_table()
+    host = socket.gethostname()
+    runners = []
+    for root, info in sorted(discover(args.root).items(), key=lambda x: str(x[0])):
+        config = read_json(root / '.runner')
+        listener, worker, cpu, ram, count = runner_processes(root, info, rows or {})
+        active, history = events(root, info)
+        status = 'Unknown' if rows is None else 'Active' if worker else 'Listening' if listener else 'Stopped'
+        runners.append({
+            'id': runner_id(host, str(root)), 'host': host, 'local': True, 'cores': os.cpu_count() or 1,
+            'name': config.get('agentName', root.name), 'scope': config.get('gitHubUrl', 'Unknown'),
+            'runner_id': config.get('agentId'), 'path': str(root),
+            'service': info.get('label') or 'Manual / unregistered service',
+            'status': status, 'cpu': cpu if rows is not None else None,
+            'ram': ram if rows is not None else None, 'processes': count,
+            'job': active if worker else None, 'history': history,
+            'manageable': bool(args.manage and platform.system() == 'Darwin' and
+                               info.get('plist') == str(HOME / 'Library/LaunchAgents' /
+                                                        (str(info.get('label')) + '.plist')))
+        })
+    return {'runners': runners, 'updated': time.time(), 'host': host, 'cores': os.cpu_count() or 1,
+            'message': '' if runners else 'No local runners found. Use --root to specify an installation or its parent.'}
 
 
 class Monitor:
@@ -205,107 +261,255 @@ class Monitor:
         self.args = args
         self.gh = (shutil.which('gh') or ('/opt/homebrew/bin/gh' if Path('/opt/homebrew/bin/gh').is_file() else None)) if args.github else None
         self.snapshot = {'runners': [], 'updated': None, 'message': 'Collecting runner information…'}
+        self.local = []
+        self.remotes = {}
         self.api = {}
         self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.control_lock = threading.Lock()
+        self.history = History(args.state / 'history.sqlite3')
 
     def local_loop(self):
         while not self.stop.is_set():
             try:
-                rows = process_table()
-                runners = []
-                for root, info in sorted(discover(self.args.root).items(), key=lambda x:str(x[0])):
-                    config = read_json(root/'.runner')
-                    listener, worker, cpu, ram, count = runner_processes(root, info, rows or {})
-                    active, history = events(root, info)
-                    status = 'Unknown' if rows is None else 'Active' if worker else 'Listening' if listener else 'Stopped'
-                    remote = self.api.get(str(root), {})
-                    # A worker process is stronger evidence than a stale log entry.
-                    runners.append({'name': config.get('agentName', root.name), 'scope': config.get('gitHubUrl', 'Unknown'),
-                                    'path': str(root), 'service': info.get('label') or 'Manual / unregistered service',
-                                    'status': status, 'cpu': cpu if rows is not None else None, 'ram': ram if rows is not None else None,
-                                    'processes': count, 'job': active if worker else None, 'history': history, **remote})
-                self.snapshot = {'runners': runners, 'updated': time.time(), 'host': socket.gethostname(), 'cores': os.cpu_count() or 1,
-                                 'message': '' if runners else 'No configured runners found. Use --root to specify a runner directory or its parent.',
-                                 'github_enabled': bool(self.gh), 'github_requested': self.args.github}
+                local = local_snapshot(self.args)
+                with self.lock:
+                    self.local = local['runners']
+                    runners = [dict(r) for r in self.local]
+                    hosts = []
+                    for alias, remote in self.remotes.items():
+                        hosts.append({'alias': alias, 'status': remote['status'], 'updated': remote.get('updated')})
+                        runners.extend(dict(r) for r in remote['runners'])
+                    for r in runners:
+                        r.update(self.api.get(r['id'], {}))
+                    self.snapshot = {**local, 'runners': runners, 'hosts': hosts,
+                                     'github_enabled': bool(self.gh), 'github_requested': self.args.github}
+                notices = self.history.record(runners)
+                if self.args.notify and platform.system() == 'Darwin':
+                    for notice in notices:
+                        notify_mac(notice)
             except Exception as exc:
-                self.snapshot = {**self.snapshot, 'message': f'Collection error: {type(exc).__name__}'}
+                with self.lock:
+                    self.snapshot = {**self.snapshot, 'message': 'Collection error: ' + type(exc).__name__}
             self.stop.wait(self.args.interval)
+
+    def remote_loop(self, alias):
+        while not self.stop.is_set():
+            try:
+                data = remote_snapshot(alias)
+                runners = []
+                for r in data['runners']:
+                    # Never accept remote management capabilities.
+                    r = dict(r)
+                    r.update(id=runner_id(alias, str(r['path'])), host=alias, local=False, manageable=False)
+                    runners.append(r)
+                with self.lock:
+                    self.remotes[alias] = {'runners': runners, 'status': 'Reachable', 'updated': time.time()}
+            except Exception:
+                with self.lock:
+                    previous = self.remotes.get(alias, {})
+                    runners = [{**r, 'status': 'Unknown', 'cpu': None, 'ram': None, 'job': None}
+                               for r in previous.get('runners', [])]
+                    self.remotes[alias] = {'runners': runners, 'status': 'Unreachable',
+                                           'updated': previous.get('updated')}
+            self.stop.wait(max(10, self.args.interval))
 
     def api_loop(self):
         while not self.stop.is_set():
-            cache = {}
-            new = {}
-            for root in discover(self.args.root):
+            cache, new = {}, {}
+            with self.lock:
+                runners = list(self.local) + [r for remote in self.remotes.values() for r in remote['runners']]
+            for r in runners:
                 if self.stop.is_set():
                     break
                 try:
-                    data = gh_data(read_json(root/'.runner'), cache, self.gh)
-                    new[str(root)] = {**data, 'github_updated': time.time()}
+                    data = gh_data({'gitHubUrl': r['scope'], 'agentId': r.get('runner_id')}, cache, self.gh)
+                    new[r['id']] = {**data, 'github_updated': time.time()}
                 except Exception:
-                    new[str(root)] = {'github': 'Unavailable', 'github_updated': time.time()}
-            self.api = new
+                    new[r['id']] = {'github': 'Unavailable', 'github_updated': time.time()}
+            with self.lock:
+                self.api = new
             self.stop.wait(60)
+
+    def control(self, key, action):
+        if not self.args.manage or platform.system() != 'Darwin':
+            raise ValueError('Runner management is disabled')
+        with self.control_lock:
+            rows = process_table()
+            for root, info in discover(self.args.root).items():
+                if runner_id(socket.gethostname(), str(root)) != key:
+                    continue
+                _, worker, _, _, _ = runner_processes(root, info, rows or {})
+                with self.lock:
+                    github_busy = self.api.get(key, {}).get('github') == 'Active'
+                return manage_agent(info, action, rows is None or worker or github_busy)
+            raise ValueError('Unknown local runner')
 
 
 HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Actions Runner Monitor</title><style>
 :root{color-scheme:dark;--bg:#10151c;--panel:#181f29;--line:#303b49;--text:#e7edf5;--muted:#99a8bb;--blue:#70aafa;--green:#49d59a;--yellow:#f2c36a;--red:#ff8585}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px -apple-system,BlinkMacSystemFont,system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:end;gap:20px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:29px;margin:0 0 7px;letter-spacing:-.8px}h2{font-size:18px;margin:0;overflow-wrap:anywhere}h3{font-size:13px;color:var(--muted);margin:20px 0 10px;text-transform:uppercase;letter-spacing:.05em}.muted,small{color:var(--muted)}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:18px 0 24px}.tile,.runner{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px}.big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:15px}.top,.line{display:flex;justify-content:space-between;gap:12px;align-items:center}.status{font-size:12px;font-weight:700;border:1px solid currentColor;padding:4px 9px;border-radius:20px;white-space:nowrap}.Active,.Succeeded{color:var(--green)}.Listening,.Idle{color:var(--blue)}.Stopped,.Offline,.Failed{color:var(--red)}.Unknown,.Canceled,.Cancelled{color:var(--yellow)}.scope,.path{overflow-wrap:anywhere;margin-top:7px}.path{font-size:12px;color:var(--muted)}.bar{height:7px;border-radius:9px;background:#303b49;overflow:hidden;margin:8px 0 14px}.fill{background:var(--blue);height:100%;border-radius:9px}.job{padding:12px;background:#111922;border-radius:8px;overflow-wrap:anywhere}.history{margin-top:5px;max-height:250px;overflow:auto}.entry{display:grid;grid-template-columns:1fr auto;gap:5px 12px;padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.entry:last-child{border:0}.entry small{grid-column:1/-1}.foot{margin-top:20px;color:var(--muted);line-height:1.55}a{color:var(--blue)}.warning{color:var(--yellow);margin:12px 0}button{background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 12px;cursor:pointer}button:hover{border-color:var(--blue)}
-</style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local macOS runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header><section id="summary" class="summary"></section><div id="message" class="warning"></div><section id="runners" class="grid"></section><div class="foot">Local status is based on runner listener/worker processes; “Listening” does not guarantee GitHub connectivity. CPU is summed process CPU (% of one core); RAM is summed RSS and may include shared pages. History comes from the recent service stdout log, not all GitHub runs. GitHub queue counts, when enabled, are repository-wide queued workflows, not jobs assigned to this runner. Read-only · localhost only.</div></main><script>
+</style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local macOS runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header><section id="summary" class="summary"></section><div id="message" class="warning"></div><section id="runners" class="grid"></section><section id="extensions"></section><div class="foot">Local status is based on runner listener/worker processes; “Listening” does not guarantee GitHub connectivity. CPU is summed process CPU (% of one core); RAM is summed RSS and may include shared pages. History comes from the recent service stdout log, not all GitHub runs. GitHub queue counts, when enabled, are repository-wide queued workflows, not jobs assigned to this runner. Localhost only · remote hosts via SSH · management is opt-in.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return `${Math.floor(s/3600)?Math.floor(s/3600)+'h ':''}${Math.floor(s%3600/60)}m ${s%60}s`};let paused=false,working=false; $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
-function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);add(top,'span',r.status,'status '+r.status);add(e,'div',r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job)add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path');add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
-async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json())}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}refresh();setInterval(refresh,2000);
-</script></body></html>'''
+function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);e.dataset.runnerId=r.id;add(e,'small',r.host,'muted');add(top,'span',r.status,'status '+r.status);add(e,'div',r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(r.cores||d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job)add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path');add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
+async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();render(data);window.runnerExtras?.(data)}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}refresh();setInterval(refresh,2000);
+</script><script src="/dashboard.js"></script></body></html>'''
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=lambda s: Path(s).expanduser(), action='append', default=[], help='Additional runner installation or parent directory (repeatable)')
-    parser.add_argument('--port', type=int, default=8768, help='Local dashboard port (default: 8768)')
-    parser.add_argument('--interval', type=float, default=3, help='Local sample interval in seconds (default: 3)')
-    parser.add_argument('--github', action='store_true', help='Optional read-only GitHub API via an authenticated gh CLI')
-    parser.add_argument('--no-browser', action='store_true', help='Do not automatically open the dashboard')
-    args = parser.parse_args()
-    if args.interval < 1 or not 1 <= args.port <= 65535:
-        parser.error('interval must be at least 1; port must be 1–65535')
-    monitor = Monitor(args)
+    parser.add_argument('--config', type=Path, default=CONFIG_DIR / 'config.json')
+    parser.add_argument('--root', type=lambda s: Path(s).expanduser(), action='append', default=[])
+    parser.add_argument('--remote', action='append', default=[], help='SSH alias (repeatable)')
+    parser.add_argument('--state', type=Path, default=STATE_DIR)
+    parser.add_argument('--port', type=int, default=8768)
+    parser.add_argument('--summary-port', type=int, default=8769, help='Read-only loopback metrics port; 0 disables')
+    parser.add_argument('--interval', type=float, default=3)
+    parser.add_argument('--github', action='store_true', default=False)
+    parser.add_argument('--manage', action='store_true', default=False)
+    parser.add_argument('--notify', action='store_true', default=False)
+    parser.add_argument('--no-browser', action='store_true', default=False)
+    parser.add_argument('--snapshot', action='store_true', help='Print a single local read-only snapshot and exit')
+    # Apply config as defaults; explicit CLI values take precedence.
+    import sys
+    incoming = sys.argv[1:] if argv is None else argv
+    preliminary, _ = parser.parse_known_args(incoming)
+    if preliminary.config.expanduser().exists():
+        try:
+            conf = json.loads(preliminary.config.expanduser().read_text())
+            if not isinstance(conf, dict):
+                raise ValueError('expected an object')
+            for key in ('github', 'manage', 'notify', 'no_browser'):
+                if key in conf and not isinstance(conf[key], bool):
+                    raise ValueError(key + ' must be boolean')
+            for key in ('root', 'remote'):
+                if key in conf and (not isinstance(conf[key], list) or not all(isinstance(v, str) for v in conf[key])):
+                    raise ValueError(key + ' must be a list of strings')
+            parser.set_defaults(**{key: value for key, value in conf.items()
+                                   if key in ('root', 'remote', 'github', 'manage', 'notify', 'no_browser',
+                                              'port', 'summary_port', 'interval')})
+        except (OSError, ValueError) as exc:
+            parser.error('Invalid config: ' + str(exc))
+    args = parser.parse_args(incoming)
+    args.root = [Path(p).expanduser() for p in args.root]
+    args.remote = list(dict.fromkeys(args.remote))
+    if (not isinstance(args.interval, (int, float)) or not 1 <= args.interval <= 3600 or
+            not isinstance(args.port, int) or not 1 <= args.port <= 65535 or
+            not isinstance(args.summary_port, int) or not 0 <= args.summary_port <= 65535 or
+            args.port == args.summary_port):
+        parser.error('Invalid interval or ports')
+    if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}', alias) for alias in args.remote):
+        parser.error('Remote must be an SSH alias or user@hostname')
+    return args
+
+
+def make_handler(monitor, port, token, metrics_only=False):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.headers.get('Host') != f'127.0.0.1:{args.port}':
-                self.send_error(403); return
-            if self.path == '/':
-                body, content_type = HTML.encode(), 'text/html; charset=utf-8'
-            elif self.path == '/api/status':
-                body, content_type = json.dumps(monitor.snapshot).encode(), 'application/json'
-            else:
-                self.send_error(404); return
-            self.send_response(200)
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(10)
+
+        def allowed(self):
+            return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+
+        def respond(self, data, code=200, content_type='application/json'):
+            body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
+            self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Frame-Options', 'DENY')
-            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):
+            # The dedicated metrics listener exposes only anonymous aggregate counts.
+            if not metrics_only and not self.allowed():
+                self.send_error(403)
+                return
+            path = urlsplit(self.path)
+            if path.path == '/api/summary':
+                self.respond(summary(monitor.snapshot))
+            elif metrics_only:
+                self.send_error(404)
+            elif path.path == '/':
+                page = HTML.replace('<head>', '<head><meta name="control-token" content="' + token + '">', 1)
+                self.respond(page.encode(), content_type='text/html; charset=utf-8')
+            elif path.path == '/dashboard.js':
+                self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
+            elif path.path == '/api/status':
+                self.respond(monitor.snapshot)
+            elif path.path == '/api/history':
+                hours = 168 if parse_qs(path.query).get('hours') == ['168'] else 24
+                self.respond(monitor.history.report(hours))
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if metrics_only or not self.allowed() or self.path != '/api/control':
+                self.send_error(403)
+                return
+            origin = self.headers.get('Origin')
+            if origin not in (f'http://127.0.0.1:{port}', f'http://localhost:{port}') or not secrets.compare_digest(
+                    self.headers.get('X-Runner-Control', ''), token):
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 2048:
+                    raise ValueError('Invalid body length')
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError('Invalid body')
+                result = monitor.control(data.get('id'), data.get('action'))
+                self.respond({'message': result})
+            except (ValueError, RuntimeError, OSError) as exc:
+                self.respond({'message': str(exc)}, 409)
+
         def log_message(self, *_args):
             pass
+
+    return Handler
+
+
+def main():
+    args = parse_args()
+    os.umask(0o077)
+    if args.snapshot:
+        args.manage = False
+        print(json.dumps(local_snapshot(args), allow_nan=False))
+        return
+    monitor = Monitor(args)
+    token = secrets.token_urlsafe(32)
+    servers = []
     try:
-        server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    except OSError as exc:
-        parser.exit(1, f'Cannot start dashboard: {exc}. Try --port 8769.\n')
-    threading.Thread(target=monitor.local_loop, daemon=True).start()
-    if monitor.gh:
-        threading.Thread(target=monitor.api_loop, daemon=True).start()
-    url = f'http://127.0.0.1:{args.port}/'
-    print(f'Runner monitor: {url}\nPress Control+C to stop. Runners are not affected.', flush=True)
-    if not args.no_browser:
-        webbrowser.open(url)
-    try:
+        server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(monitor, args.port, token))
+        servers.append(server)
+        if args.summary_port:
+            metrics = ThreadingHTTPServer(('127.0.0.1', args.summary_port),
+                                          make_handler(monitor, args.summary_port, token, True))
+            servers.append(metrics)
+        threading.Thread(target=monitor.local_loop, daemon=True).start()
+        for alias in args.remote:
+            threading.Thread(target=monitor.remote_loop, args=(alias,), daemon=True).start()
+        if monitor.gh:
+            threading.Thread(target=monitor.api_loop, daemon=True).start()
+        for extra in servers[1:]:
+            threading.Thread(target=extra.serve_forever, daemon=True).start()
+        url = f'http://127.0.0.1:{args.port}/'
+        print(f'Runner monitor: {url}', flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         monitor.stop.set()
-        server.server_close()
+        for extra in servers[1:]:
+            extra.shutdown()
+        for listener in servers:
+            listener.server_close()
 
 
 if __name__ == '__main__':

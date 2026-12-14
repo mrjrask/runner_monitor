@@ -1,0 +1,222 @@
+"""Exercise the monitor using fixtures; never start or stop real runners."""
+import argparse
+import http.client
+import json
+import os
+import plistlib
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import install
+import monitor_features as mf
+import runner_monitor as rm
+
+
+class RunnerTests(unittest.TestCase):
+    def test_discovery_reads_only_configured_runner(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            root = home / "actions-runner-test"
+            root.mkdir()
+            (root / ".runner").write_text('{"agentName":"test"}')
+            fake = home / "actions-runner-empty"
+            fake.mkdir()
+            with patch.object(rm, "HOME", home):
+                self.assertIn(root, rm.discover([]))
+                self.assertNotIn(fake, rm.discover([]))
+
+    def test_process_tree(self):
+        root = Path("/tmp/runner")
+        rows = {
+            1: (0, 0.5, 1024, str(root / "bin/Runner.Listener") + " run"),
+            2: (1, 2.5, 2048, str(root / "bin/Runner.Worker") + " spawn"),
+            3: (2, 50.0, 3072, "python test.py"),
+            4: (0, 90.0, 4096, "/other/Runner.Listener run"),
+        }
+        self.assertEqual(rm.runner_processes(root, {}, rows), (True, True, 53.0, 6, 3))
+
+    def test_events_dedupe_and_duration(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            logfile = root / "stdout.log"
+            logfile.write_text(
+                "2026-01-01 00:00:00Z: Running job: quality\n"
+                "2026-01-01 00:00:12Z: Job quality completed with result: Succeeded\n"
+                "2026-01-01 00:00:13Z: Listening for Jobs\n"
+                "2026-01-01 00:01:00Z: Running job: next\n"
+            )
+            active, history = rm.events(root, {"stdout": str(logfile)})
+            self.assertEqual(active["name"], "next")
+            self.assertEqual(history[0]["duration"], 12)
+            self.assertEqual(history[0]["result"], "Succeeded")
+
+    def test_github_queue(self):
+        def fake(*args, **kwargs):
+            endpoint = args[-1]
+            if "/runners/" in endpoint:
+                return '{"status":"online","busy":false}'
+            return '{"total_count":2,"workflow_runs":[{"id":1,"name":"Quality","created_at":"2026-01-01T00:00:00Z","html_url":"https://github.com/a/b/actions/runs/1","status":"queued"}]}'
+        with patch.object(rm, "command", fake):
+            out = rm.gh_data({"gitHubUrl": "https://github.com/a/b", "agentId": 1}, {}, "/usr/bin/gh")
+        self.assertEqual(out["github"], "Idle")
+        self.assertEqual(out["queued"], 2)
+        self.assertEqual(out["queue_runs"][0]["name"], "Quality")
+        self.assertEqual(rm.gh_data({"gitHubUrl": "https://example.org/a/b", "agentId": 1}, {}, "gh"), {})
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "config.json"
+            conf.write_text('{"github":true,"root":["~/github-runners"],"remote":["pi@cm5"],"port":8870}')
+            args = rm.parse_args(["--config", str(conf), "--port", "8871"])
+            self.assertTrue(args.github)
+            self.assertEqual(args.root, [Path.home() / "github-runners"])
+            self.assertEqual(args.remote, ["pi@cm5"])
+            self.assertEqual(args.port, 8871)
+
+
+class HistoryTests(unittest.TestCase):
+    def test_samples_jobs_alerts_and_retention(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = mf.History(Path(d) / "history.sqlite3")
+            now = 1_800_000_000
+            runner = {"id": "r", "host": "mac", "name": "runner", "scope": "repo",
+                      "status": "Active", "cpu": 120, "ram": 400,
+                      "history": [{"name": "quality", "finished": now - 10,
+                                   "result": "Succeeded", "duration": 30}]}
+            self.assertEqual(db.record([runner], now), [])
+            self.assertEqual(db.record([runner], now + 3), [])
+            stopped = {**runner, "status": "Stopped", "cpu": 0, "ram": 0}
+            self.assertEqual(len(db.record([stopped], now + 31)), 1)
+            report = db.report(24, now + 32)
+            self.assertEqual(report["stats"][0]["completed"], 1)
+            self.assertEqual(report["stats"][0]["success"], 1)
+            self.assertEqual(report["stats"][0]["average_seconds"], 30)
+            self.assertEqual(sum(p["count"] for p in report["series"]["r"]), 2)
+            self.assertEqual(len(report["alerts"]), 1)
+            db.record([], now + 10 * mf.DAY)
+            self.assertEqual(db.report(168, now + 10 * mf.DAY)["series"], {})
+
+    def test_summary(self):
+        self.assertEqual(mf.summary({"runners": [
+            {"status": "Active"}, {"status": "Stopped", "github": "Offline"},
+            {"status": "Unknown"}]})["offline"], 1)
+
+    def test_invalid_remote_alias(self):
+        with self.assertRaises(ValueError):
+            mf.remote_snapshot("-oProxyCommand=anything")
+
+    def test_remote_ssh_is_read_only(self):
+        with patch.object(mf, "run", return_value=(0, '{"runners":[]}')) as call:
+            self.assertEqual(mf.remote_snapshot("pi@cm5"), {"runners": []})
+        args = call.call_args.args[0]
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertEqual(args[-1], "python3 ~/.local/share/runner-monitor/runner_monitor.py --snapshot")
+
+
+class ManagementTests(unittest.TestCase):
+    def test_refuses_busy_runner_and_unknown_label(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            label = "actions.runner.owner.repo.runner"
+            plist = home / "Library/LaunchAgents" / (label + ".plist")
+            plist.parent.mkdir(parents=True)
+            plist.write_text("fixture")
+            info = {"label": label, "plist": str(plist)}
+            execute = Mock(return_value=(0, ""))
+            with self.assertRaises(ValueError):
+                mf.manage_agent(info, "stop", True, home, execute)
+            with self.assertRaises(ValueError):
+                mf.manage_agent({"label": "unrelated"}, "start", False, home, execute)
+            execute.assert_not_called()
+            mf.manage_agent(info, "restart", False, home, execute)
+            self.assertEqual([c.args[0][1] for c in execute.call_args_list],
+                             ["print", "bootout", "bootstrap"])
+
+
+class HTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.monitor = Mock()
+        self.monitor.snapshot = {"runners": [], "updated": 1}
+        self.monitor.history.report.return_value = {"hours": 24}
+        self.monitor.control.return_value = "OK"
+
+    def server(self, metrics=False):
+        server = rm.ThreadingHTTPServer(("127.0.0.1", 0), rm.make_handler(self.monitor, 0, "test-token", metrics))
+        port = server.server_address[1]
+        server.RequestHandlerClass = rm.make_handler(self.monitor, port, "test-token", metrics)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return port
+
+    def request(self, port, method, path, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request(method, path, body, headers or {})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_dashboard_and_csrf(self):
+        port = self.server()
+        code, body = self.request(port, "GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"test-token", body)
+        self.assertEqual(self.request(port, "GET", "/dashboard.js")[0], 200)
+        self.assertEqual(self.request(port, "GET", "/api/status", {"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.request(port, "POST", "/api/control", body="{}")[0], 403)
+        headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token",
+                   "Content-Type": "application/json"}
+        self.assertEqual(self.request(port, "POST", "/api/control", headers, '{"id":"r","action":"start"}')[0], 200)
+        self.monitor.control.assert_called_once_with("r", "start")
+
+    def test_metrics_port_only_serves_summary(self):
+        port = self.server(True)
+        self.assertEqual(json.loads(self.request(port, "GET", "/api/summary")[1])["runners"], 0)
+        self.assertEqual(self.request(port, "GET", "/api/status")[0], 404)
+        self.assertEqual(self.request(port, "POST", "/api/control", body="{}")[0], 403)
+
+
+class InstallerTests(unittest.TestCase):
+    def test_agent_install_uninstall_preserves_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            args = argparse.Namespace(agent_only=True, github=False, manage=False, notify=False,
+                                      remote=[], root=["~/runners"], port=None, summary_port=None)
+            with patch.object(install.platform, "system", return_value="Linux"):
+                install.install(args, home)
+                app, config, state, plist = install.paths(home)
+                self.assertTrue((app / "runner_monitor.py").is_file())
+                self.assertFalse(plist.exists())
+                (state / "test.db").write_text("history")
+                install.uninstall(argparse.Namespace(purge=False), home)
+                self.assertFalse((app / "runner_monitor.py").exists())
+                self.assertTrue((state / "test.db").exists())
+                self.assertTrue((config / "config.json").exists())
+                install.uninstall(argparse.Namespace(purge=True), home)
+                self.assertFalse(state.exists())
+                self.assertFalse(config.exists())
+
+    def test_launchagent_has_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            args = argparse.Namespace(agent_only=False, github=True, manage=True, notify=False,
+                                      remote=[], root=[], port=8870, summary_port=8871)
+            with patch.object(install.platform, "system", return_value="Darwin"), \
+                    patch.object(install, "invoke", return_value=Mock(returncode=1)):
+                install.install(args, home)
+                app, config, state, plist = install.paths(home)
+                data = plistlib.loads(plist.read_bytes())
+                self.assertEqual(data["ProgramArguments"][1], str(app / "runner_monitor.py"))
+                self.assertTrue(data["RunAtLoad"])
+                self.assertTrue(data["KeepAlive"])
+                self.assertTrue(json.loads((config / "config.json").read_text())["manage"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,152 @@
+# Runner Monitor
+
+A local-first GitHub Actions self-hosted runner dashboard for macOS, with read-only monitoring of Linux and Raspberry Pi hosts over SSH. Uses Python 3.10+ and the standard library only.
+
+## Features
+
+- Automatic discovery of configured runners, macOS LaunchAgents/LaunchDaemons and common runner directories; additional roots supported.
+- Active, listening, stopped and unknown process states; current job, elapsed time, recent completions, CPU (% of one core), RSS and descendant process count.
+- Optional GitHub CLI integration: GitHub-reported online/busy state, repository-wide queued workflow counts, up to 30 queued runs with links and wait ages.
+- Persistent SQLite history: 24-hour and seven-day CPU, memory and sampled utilization charts; per-repository success rates and mean job duration; availability transition history.
+- Optional macOS Notification Center alerts for observed runner availability changes.
+- Read-only remote snapshots over authenticated SSH, with host connectivity and last successful update time.
+- Optional start, stop and restart controls for the current user's standard macOS Actions LaunchAgents.
+- Persistent monitor service, installer/uninstaller, and a separate anonymous, read-only aggregate JSON endpoint for Homepage.
+
+No ntfy integration. No Python packages, database server or JavaScript framework to install.
+
+## Quick start on a Mac
+
+Requires Python 3.10+ (Homebrew Python is fine). If you want GitHub API integration, install and authenticate the GitHub CLI under the same user account:
+
+```bash
+brew install gh
+gh auth login
+```
+
+Clone and install the monitor's own per-user LaunchAgent. Do not use sudo.
+
+```bash
+git clone https://github.com/mrjrask/runner_monitor.git
+cd runner_monitor
+bash install.sh --github --manage --notify
+open http://127.0.0.1:8768/
+```
+
+All three flags are optional. Without them the dashboard is read-only, uses local information and displays alerts inside the application. The installer never installs, registers or starts a GitHub runner.
+
+To run the monitor in the foreground instead:
+
+```bash
+python3 runner_monitor.py --github --manage --notify
+```
+
+Stop the foreground monitor with Control+C. Avoid running a foreground instance on the same ports as the service. Use --port and --summary-port to change them, or --summary-port 0 to disable the metrics listener. The dashboard refreshes every two seconds; local polling defaults to three seconds.
+
+## Configuration and service
+
+Configuration is stored in ~/.config/runner-monitor/config.json. See examples/config.example.json. An example for a Mac with runner installations in a custom parent directory and a Raspberry Pi SSH alias:
+
+```json
+{
+  "root": ["~/github-runners"],
+  "remote": ["cm5"],
+  "github": true,
+  "manage": true,
+  "notify": true,
+  "port": 8768,
+  "summary_port": 8769,
+  "interval": 3
+}
+```
+
+The command-line equivalents are repeatable --root and --remote. Settings in the JSON file are defaults; CLI options override scalar values and append roots/hosts. Edit the JSON booleans to disable optional features. The service reads settings at startup.
+
+```bash
+launchctl print "gui/$(id -u)/com.mrjrask.runner-monitor"
+launchctl kickstart -k "gui/$(id -u)/com.mrjrask.runner-monitor"
+```
+
+The service starts at user login and is restarted by launchd if it exits. It does not run before the user logs in. The dashboard remains available when its browser tab is closed. Logs are in ~/.local/state/runner-monitor/service.log and service-error.log. History is stored alongside them in history.sqlite3. The installer copies source into ~/.local/share/runner-monitor so the checkout may be moved.
+
+To update after a new version is available:
+
+```bash
+git pull --ff-only
+bash install.sh
+```
+
+Existing configuration and history are retained. The monitor service is restarted, not the Actions runner services.
+
+## Remote hosts (Linux, Raspberry Pi, another Mac)
+
+Install the read-only snapshot agent on each remote machine under the user who owns the runner. On the remote host:
+
+```bash
+git clone https://github.com/mrjrask/runner_monitor.git
+cd runner_monitor
+bash install.sh --agent-only
+```
+
+On the monitoring Mac, configure SSH key authentication and a trusted host key. For example, if cm5 is a configured SSH alias:
+
+```bash
+ssh cm5 'python3 ~/.local/share/runner-monitor/runner_monitor.py --snapshot'
+bash install.sh --remote cm5
+```
+
+The remote command must use the same account that installed the agent. Add --root on the remote agent installation if runner folders are nonstandard; for example bash install.sh --agent-only --root ~/github-runners. Linux systemd service logs require permission to read the relevant journal; no sudo is used. A missing journal may mean unavailable job names/history even when the worker is active. Local runner processes and resource metrics still work. The monitor polls remote hosts independently using SSH BatchMode and strict host key checking; failed connections are marked unreachable, and prior runner statuses become unknown.
+
+Remote runner controls are intentionally not supported: only monitoring. Remote hosts must be trusted because they supply their own telemetry.
+
+## History and job statistics
+
+A sample is stored every 30 seconds per observed runner; 24-hour charts use five-minute bins and seven-day charts use 30-minute bins. Gaps indicate missing measurements. Active percentage is the fraction of recorded samples with a worker, not an exact wall-clock utilization measurement. Samples expire after eight days; observed jobs and alerts after 90 days. Log-derived job history is deduplicated; older jobs that were never observed are not backfilled from GitHub. Success rate is successful completions divided by observed completions; mean duration includes only completions with a matched start. CPU values may exceed 100% because they sum process percentages. Linux ps CPU is a process-lifetime average, not an instantaneous measurement. RSS includes shared pages and is not unique physical memory.
+
+Availability changes are recorded in the dashboard, and optionally sent to macOS Notification Center (subject to OS notification permissions). Notifications do not require an open browser.
+
+## Runner controls
+
+Enable --manage only on a trusted local account. Actions are limited to discovered current-user actions.runner.* LaunchAgents. The UI asks for confirmation and the server rechecks the worker process and known GitHub busy status. It refuses stop/restart if a worker is active or process state is unavailable. There is an unavoidable race between that check and a newly assigned job; stop/restart only when you know the runner is idle and can tolerate an interruption. System daemons and remote runners are read-only. No arbitrary commands, runner registrations, GitHub mutations or job cancellation API are exposed.
+
+## Homepage
+
+The dashboard binds to loopback only. Its separate summary listener at http://127.0.0.1:8769/api/summary exposes only aggregate counts, not private repository names, paths, logs or runner controls. See examples/homepage.yaml for a ready-to-merge Custom API widget configuration ([Homepage documentation](https://gethomepage.dev/widgets/services/customapi/)).
+
+For Homepage on another machine, use an SSH tunnel. For example, run on the Mac (assuming the Linux host is an SSH alias named cm5):
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -R 127.0.0.1:8769:127.0.0.1:8769 cm5
+```
+
+The widget URL is then http://127.0.0.1:8769/api/summary from the Linux host. If Homepage runs in Docker, its server must be able to reach the forwarded socket (e.g. Linux host-network mode or a deliberately configured tunnel on its Docker network). A regular bridge-network container's loopback is not the host's loopback. Do not expose the management dashboard to the network. No network configuration is changed by the installer.
+
+## Uninstall
+
+From the checkout or installed directory:
+
+```bash
+bash uninstall.sh
+```
+
+This unloads and removes only the monitor LaunchAgent and its installed files. Configuration and history are preserved by default. To delete the monitor's data as well:
+
+```bash
+bash uninstall.sh --purge
+```
+
+Neither command touches registered runners or their work directories.
+
+## Development and CI
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q runner_monitor.py monitor_features.py install.py tests
+node --check dashboard.js
+bash -n install.sh
+bash -n uninstall.sh
+```
+
+CI checks syntax and runs unit/HTTP integration tests on GitHub-hosted macOS and Ubuntu with Python 3.10 and 3.13. The repository is public, so standard hosted CI is free and avoids executing outside PR code on private runner machines. See [GitHub billing](https://docs.github.com/en/actions/concepts/billing-and-usage) and [self-hosted runner security](https://docs.github.com/en/actions/reference/security/secure-use).
+
+The process collector does not read runner credentials or expose process command lines. GitHub integration uses the current user's authenticated gh CLI and read-only API requests; the relevant runner and Actions permissions are required. Queue totals are repository-wide workflow runs, not a guarantee that a specific runner will receive a job. Local process status is not proof of GitHub connectivity. The dashboard is designed for a personal trusted machine, not as a multi-tenant or Internet-facing service.
