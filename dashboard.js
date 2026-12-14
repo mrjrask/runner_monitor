@@ -1,8 +1,10 @@
 'use strict';
 (() => {
     const ext = document.getElementById('extensions');
+    const overview = document.getElementById('overview');
+    const tabs = document.getElementById('extension-tabs');
     const style = document.createElement('style');
-    style.textContent = '.extension{margin-top:20px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}.extension h2{margin-bottom:12px}.controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.controls button:disabled{opacity:.45;cursor:not-allowed}.plot{margin-top:14px}.plot svg{width:100%;height:110px;display:block;background:#111922;border-radius:6px}.plot small{display:block;margin:5px 0}.range{display:flex;gap:8px}.selected{border-color:var(--blue)}.data-table{width:100%;border-collapse:collapse;table-layout:auto}.data-table td,.data-table th{text-align:left;padding:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.table-wrap{overflow:auto}.alerts{max-height:220px;overflow:auto}.queue-list{max-height:280px;overflow:auto}.notice{margin:10px 0;color:var(--yellow)}';
+    style.textContent = '.extension{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:12px}.extension h2{margin-bottom:8px}.controls{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}.controls button:disabled{opacity:.45;cursor:not-allowed}.plot{margin-top:8px}.plot svg{width:100%;height:92px;display:block;background:var(--bg);border-radius:6px}.plot small{display:block;margin:4px 0}.range{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.selected{border-color:var(--blue)}.data-table{width:100%;border-collapse:collapse;table-layout:auto}.data-table td,.data-table th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.data-table th{font-size:11px;color:var(--muted);position:sticky;top:0;background:var(--panel)}.table-wrap{overflow:auto}.extension .table-wrap{max-height:320px}.alerts{max-height:220px;overflow:auto}.queue-list{max-height:280px;overflow:auto}.notice{margin:6px 0;color:var(--yellow)}.history-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.extension p{margin:6px 0}.plot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px}.plot-grid .plot{min-width:0}';
     document.head.append(style);
     const el = (tag, text, cls) => {
         const x = document.createElement(tag);
@@ -15,20 +17,21 @@
         p.append(x);
         return x;
     };
-    const section = title => {
-        const p = append(ext, 'section', undefined, 'extension');
+    const section = (title, parent=ext) => {
+        const p = append(parent, 'section', undefined, 'extension');
         append(p, 'h2', title);
         return p;
     };
-    const hardware = section('Host resources');
-    const hardwareList = append(hardware, 'div');
-    const policy = section('CI workload settings');
-    const policyText = append(policy, 'p', 'Participating builds use one shared build slot. CPU workers apply to the next build, not currently running jobs.');
+    const hardware = section('Host resources', overview);
+    const hardwareList = append(hardware, 'div', undefined, 'host-metrics');
+    const policy = section('CI workload settings', overview);
+    const policyText = append(policy, 'p', 'One shared build slot. Changes apply to future jobs.', 'subtle');
     const policyRow = append(policy, 'div', undefined, 'controls');
     const workerLabel = append(policyRow, 'label', 'Parallel test/build workers ');
     const workerInput = append(workerLabel, 'input');
     workerInput.type = 'number'; workerInput.min = '1'; workerInput.step = '1';
-    workerInput.style.cssText = 'width:6em;margin:0 8px;padding:6px';
+    workerInput.style.cssText = 'width:4.5em;margin:0 4px;padding:5px';
+    workerInput.setAttribute('aria-label','Parallel test/build workers');
     const workerSave = append(policyRow, 'button', 'Save workers');
     const policyNotice = append(policy, 'p', '', 'muted');
     let policyDirty = false, policySaving = false;
@@ -66,31 +69,34 @@
         const value = (v, units) => v == null ? 'Unavailable' : v + units;
         const items = [
             ['System CPU', value(h.cpu_percent, '%')],
-            ['Memory total', value(h.memory_total_gib, ' GiB')],
-            ['Memory used (estimate)', value(h.memory_used_gib, ' GiB')],
-            ['Memory free / pressure indicator', value(h.memory_free_percent, '%')],
+            ['Memory (estimate)', h.memory_used_gib == null || h.memory_total_gib == null ? '—' : h.memory_used_gib + ' / ' + h.memory_total_gib + ' GiB'],
+            ['Memory free indicator', value(h.memory_free_percent, '%')],
             ['CPU temperature', value(h.temperature_c, ' °C')],
-            ['Thermal CPU speed limit', value(h.thermal_speed_limit_percent, '%')],
-            ['Uptime', h.uptime_seconds == null ? 'Unavailable' : Math.floor(h.uptime_seconds/86400) + 'd ' + Math.floor(h.uptime_seconds%86400/3600) + 'h']
+            ['Thermal speed limit', value(h.thermal_speed_limit_percent, '%')],
+            ['Uptime', h.uptime_seconds == null ? '—' : Math.floor(h.uptime_seconds/86400) + 'd ' + Math.floor(h.uptime_seconds%86400/3600) + 'h']
         ];
         for (const [label, val] of items) {
-            const row = append(hardwareList, 'div', undefined, 'line');
-            append(row, 'span', label); append(row, 'strong', val);
+            const metric = append(hardwareList, 'div', undefined, 'host-metric');
+            append(metric, 'small', label); append(metric, 'strong', val);
+            if (label === 'CPU temperature') metric.title = 'Requires a supported read-only sensor utility.';
+            if (label.startsWith('Memory')) metric.title = 'Memory estimates are not macOS Activity Monitor totals.';
         }
         for (const disk of h.disks || []) {
-            const row = append(hardwareList, 'div', undefined, 'line');
-            append(row, 'span', disk.path);
-            const text = disk.free_gib + ' / ' + disk.total_gib + ' GiB free';
-            append(row, 'strong', text, disk.free_gib < 10 ? 'Failed' : disk.free_gib < 25 ? 'Unknown' : '');
+            const metric = append(hardwareList, 'div', undefined, 'host-metric disk');
+            append(metric, 'small', 'Disk free · ' + disk.path);
+            append(metric, 'strong', disk.free_gib + ' / ' + disk.total_gib + ' GiB', disk.free_gib < 10 ? 'Failed' : disk.free_gib < 25 ? 'Unknown' : '');
         }
-        append(hardwareList, 'small', 'Temperature requires a supported read-only sensor utility. Memory estimates are not macOS Activity Monitor totals.');
+        if (!(h.disks || []).length) {
+            const metric=append(hardwareList,'div',undefined,'host-metric disk');
+            append(metric,'small','Disk free'); append(metric,'strong','Unavailable');
+        }
         const p = data.ci_policy;
         if (p) {
             workerInput.max = p.max_workers;
             if (!policyDirty && !policySaving) workerInput.value = p.workers;
             workerInput.disabled = !p.manageable || policySaving;
             workerSave.disabled = !p.manageable || policySaving;
-            policyText.textContent = 'One shared CI build slot. Set 1–' + p.max_workers + ' workers for future guarded builds (not a hard CPU limit).';
+            policyText.textContent = 'One build slot · 1–' + p.max_workers + ' workers · applies to future guarded builds, not a hard CPU limit.';
         }
     }
     const hosts = section('Remote hosts');
@@ -101,7 +107,11 @@
     const range = append(historical, 'div', undefined, 'range');
     const day = append(range, 'button', '24 hours', 'selected');
     const week = append(range, 'button', '7 days');
+    const chartLabel = append(range, 'label', 'Runner ');
+    const chartRunner = append(chartLabel, 'select');
+    chartRunner.setAttribute('aria-label','Chart runner');
     const plotList = append(historical, 'div');
+    chartRunner.onchange = () => renderHistory();
     const stats = section('Repository job statistics');
     const statsList = append(stats, 'div', undefined, 'table-wrap');
     const history = section('Completed job history');
@@ -109,10 +119,34 @@
     const alerts = section('Availability alerts');
     const alertList = append(alerts, 'div', undefined, 'alerts');
     const notice = el('div', '', 'notice');
-    ext.before(notice);
+    notice.setAttribute('role','status');
+    tabs.before(notice);
     let hours = 24, lastHistory = 0, fetching = false, latest = {runners: []}, report = null, pending = false;
     const fmtTime = t => t ? new Date(t * 1000).toLocaleString() : '—';
-    const dur = s => s == null ? '—' : Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
+    const dur = s => s == null || !Number.isFinite(s) ? '—' : Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
+    const views = [['jobs','Completed jobs',history],['stats','Statistics',stats],['charts','Workload charts',historical],['queue','Queue',queue],['alerts','Alerts',alerts],['hosts','Remote hosts',hosts]];
+    let selectedView = 'jobs';
+    const viewButtons = new Map();
+    function selectView(key) {
+        selectedView = key;
+        for(const [id,,panel] of views) {
+            panel.hidden = id !== key;
+            viewButtons.get(id).setAttribute('aria-pressed',String(id===key));
+        }
+        if(['jobs','stats','charts','alerts'].includes(key)) {
+            renderHistory();
+            refreshHistory();
+        }
+    }
+    for(const [key,label,panel] of views) {
+        const button = append(tabs,'button',label);
+        panel.id = 'view-' + key;
+        button.setAttribute('aria-controls',panel.id);
+        button.setAttribute('aria-pressed',String(key===selectedView));
+        panel.hidden = key!==selectedView;
+        button.onclick = () => selectView(key);
+        viewButtons.set(key,button);
+    }
 
     function chart(parent, points, metric, color, label, max) {
         const wrap = append(parent, 'div', undefined, 'plot');
@@ -161,22 +195,31 @@
 
     function renderHistory() {
         if (!report) return;
-        plotList.replaceChildren();
-        const seen = new Set();
-        for (const r of latest.runners || []) {
-            const points = report.series[r.id] || [];
-            seen.add(r.id);
-            const panel = append(plotList, 'div', undefined, 'extension');
-            append(panel, 'h3', (r.display_name || r.name) + ' · ' + r.host);
-            if (!points.length) {
-                append(panel, 'p', 'History appears as samples accumulate.', 'muted');
-                continue;
+        // Keep the selected chart runner stable as snapshots refresh.
+        const runners = latest.runners || [], previous = chartRunner.value;
+        const ordered = runners.slice().sort((a,b)=>(a.project||a.name).localeCompare(b.project||b.name));
+        const ids = ordered.map(r=>r.id);
+        if (JSON.stringify([...chartRunner.options].map(o=>o.value)) !== JSON.stringify(ids)) {
+            chartRunner.replaceChildren();
+            for(const r of ordered) {
+                const option = append(chartRunner,'option',r.project||r.display_name||r.name);
+                option.value = r.id;
             }
-            chart(panel, points, 'cpu', '#70aafa', 'CPU (% of one core)', Math.max(100, r.cores * 100 || 100, ...points.map(p => p.cpu)));
-            chart(panel, points, 'ram', '#49d59a', 'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100));
-            chart(panel, points, 'active', '#f2c36a', 'Active samples (%)', 100);
+            if(ids.includes(previous)) chartRunner.value=previous;
         }
-        if (!seen.size) append(plotList, 'p', 'No discovered runners yet.', 'muted');
+        plotList.replaceChildren();
+        const r = runners.find(item=>item.id===chartRunner.value);
+        if(!r) append(plotList,'p','No discovered runners yet.','muted');
+        else {
+            const points = report.series[r.id] || [];
+            if(!points.length) append(plotList,'p','History appears as samples accumulate.','muted');
+            else {
+                const grid = append(plotList,'div',undefined,'plot-grid');
+                chart(grid, points, 'cpu', '#70aafa', 'CPU (% of one core)', Math.max(100, r.cores * 100 || 100, ...points.map(p => p.cpu)));
+                chart(grid, points, 'ram', '#49d59a', 'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100));
+                chart(grid, points, 'active', '#f2c36a', 'Active samples (%)', 100);
+            }
+        }
         statsList.replaceChildren();
         const table = append(statsList, 'table', undefined, 'data-table');
         const head = append(append(table, 'thead'), 'tr');
@@ -195,8 +238,9 @@
         for (const j of report.jobs || []) {
             const tr = append(jobBody, 'tr');
             const runner = (latest.runners || []).find(r => r.id === j.runner);
-            for (const val of [j.project, j.name, runner ? (runner.display_name || runner.name) + ' · ' + runner.host : j.runner,
-                               j.result, fmtTime(j.finished), dur(j.duration)]) append(tr, 'td', val);
+            for (const val of [j.project, j.name, runner ? (runner.display_name || runner.name) + ' · ' + runner.host : j.runner]) append(tr, 'td', val);
+            append(append(tr,'td'),'span',j.result,'status '+j.result);
+            append(tr,'td',fmtTime(j.finished));append(tr,'td',dur(j.duration));
         }
         if (!(report.jobs || []).length) append(historyList, 'p', 'No completed jobs in this time range.', 'muted');
         append(historyList, 'p', 'Up to 200 most recent observed jobs in the selected time range. Shared runner jobs may have an unknown project.', 'muted');
@@ -249,8 +293,18 @@
             notice.textContent = 'Management request failed: ' + e.message;
         } finally {
             pending = false;
+            window.redraw?.();
         }
     }
+    window.runnerControls = (parent,r) => {
+        const group = append(parent, 'div', undefined, 'controls');
+        for (const action of ['start','stop','restart']) {
+            const b=append(group,'button',action[0].toUpperCase()+action.slice(1));
+            b.dataset.focusKey='control-'+r.id+'-'+action;
+            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github==='Active');
+            b.onclick=()=>control(r,action);
+        }
+    };
 
     window.runnerExtras = data => {
         latest = data;
@@ -281,16 +335,8 @@
             }
         }
         append(queueList, 'p', 'Repository-wide workflow queues (up to 30 listed per repository), not job assignments to a specific runner. Wait age uses run creation time.', 'muted');
-        for (const card of document.querySelectorAll('[data-runner-id]')) {
-            const r = (data.runners || []).find(x => x.id === card.dataset.runnerId);
-            if (!r || !r.manageable) continue;
-            const group = append(card, 'div', undefined, 'controls');
-            for (const action of ['start', 'stop', 'restart']) {
-                const b = append(group, 'button', action[0].toUpperCase() + action.slice(1));
-                b.disabled = pending || (action === 'start' ? r.status !== 'Stopped' : r.status !== 'Listening' || r.github === 'Active');
-                b.onclick = () => control(r, action);
-            }
-        }
+        viewButtons.get('hosts').textContent='Remote hosts'+((data.hosts||[]).length?' ('+data.hosts.length+')':'');
+        viewButtons.get('queue').textContent='Queue'+(scopes.size?' ('+[...scopes.values()].reduce((n,r)=>n+(Number.isFinite(r.queued)?r.queued:0),0)+')':'');
         refreshHistory();
     };
 })();
