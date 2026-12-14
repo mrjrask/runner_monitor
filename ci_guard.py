@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import os
 import shutil
 import signal
@@ -48,6 +49,17 @@ def require_space(root, minimum):
             raise RuntimeError(f"At least {minimum} GiB free required on {path}")
 
 
+def worker_count(path=None, cores=None):
+    cores = max(1, cores or os.cpu_count() or 1)
+    default = min(4, cores)
+    try:
+        data = json.loads((path or Path.home() / ".config/runner-monitor/ci-policy.json").read_text())
+        value = data.get("workers")
+        return min(value, cores) if type(value) is int and value >= 1 else default
+    except (OSError, ValueError, AttributeError):
+        return default
+
+
 def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
     lock_dir = lock_dir or Path.home() / ".local/state/runner-monitor"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -83,7 +95,11 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             require_space(root, minimum)
             # Child inherits the lock so abrupt termination of this wrapper
             # alone cannot permit a competing build while the child runs.
-            child = subprocess.Popen(command, cwd=root, start_new_session=True, pass_fds=(lock.fileno(),))
+            workers = worker_count()
+            print(f"CI parallelism: {workers} workers (not a hard CPU affinity limit)", flush=True)
+            env = {**os.environ, "CI_BUILD_WORKERS": str(workers),
+                   "PYTEST_XDIST_AUTO_NUM_WORKERS": str(workers)}
+            child = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, pass_fds=(lock.fileno(),))
             return child.wait()
         finally:
             if child is not None and child.poll() is None:
