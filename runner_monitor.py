@@ -200,34 +200,94 @@ def events(root, info):
     return active, history[-30:][::-1]
 
 
+def github_api(gh, endpoint):
+    """Return parsed data and a safe diagnosis; never expose raw stderr or tokens."""
+    env = {**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1'}
+    try:
+        proc = subprocess.run([gh, 'api', '--hostname', 'github.com', endpoint],
+                              capture_output=True, text=True, timeout=12, env=env,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, 'GitHub API request timed out'
+    except OSError:
+        return None, 'GitHub CLI could not be executed'
+    if proc.returncode:
+        message = proc.stderr.casefold()
+        match = re.search(r'\bhttp\s+(\d{3})\b', message)
+        status = int(match.group(1)) if match else None
+        if status == 401 or any(term in message for term in (
+                'gh auth login', 'not logged', 'authentication required', 'bad credentials')):
+            reason = 'Not authenticated or credentials expired; run gh auth login'
+        elif 'keychain' in message or 'credential store' in message:
+            reason = 'GitHub CLI could not access saved credentials; check macOS Keychain'
+        elif status == 429 or 'rate limit' in message:
+            reason = 'GitHub API rate limit reached'
+        elif status == 403:
+            reason = 'HTTP 403: insufficient permissions or access restricted'
+        elif status == 404:
+            reason = 'HTTP 404: resource not found or private repository access denied'
+        elif status is not None:
+            reason = f'GitHub API HTTP {status}'
+        elif any(term in message for term in ('connection', 'network', 'dial tcp', 'lookup', 'tls', 'certificate')):
+            reason = 'GitHub network or TLS connection failed'
+        else:
+            reason = 'GitHub CLI request failed; run gh auth status and gh api in Terminal'
+        return None, reason
+    try:
+        return json.loads(proc.stdout), None
+    except ValueError:
+        return None, 'GitHub CLI returned invalid JSON'
+
+
 def gh_data(config, cache, gh):
+    if not gh:
+        return {}
     url = urlsplit(str(config.get('gitHubUrl', '')))
     scope = url.path.strip('/').split('/')
-    if not gh or url.hostname != 'github.com' or len(scope) not in (1,2) or not all(re.fullmatch(r'[A-Za-z0-9_.-]+', p) for p in scope):
-        return {}
-    base = 'repos/'+'/'.join(scope) if len(scope)==2 else 'orgs/'+scope[0]
+    if url.hostname != 'github.com' or len(scope) not in (1, 2) or not all(
+            re.fullmatch(r'[A-Za-z0-9_.-]+', p) for p in scope):
+        return {'github': 'Unavailable', 'github_error': 'Repository or organization scope is unknown'}
+    base = 'repos/' + '/'.join(scope) if len(scope) == 2 else 'orgs/' + scope[0]
     rid = str(config.get('agentId', ''))
-    if not rid.isdigit():
-        return {}
+    name = config.get('agentName')
+
     def get(endpoint):
         if endpoint not in cache:
-            output = command(gh, 'api', '--hostname', 'github.com', endpoint, timeout=12)
-            try:
-                cache[endpoint] = json.loads(output) if output else None
-            except ValueError:
-                cache[endpoint] = None
+            cache[endpoint] = github_api(gh, endpoint)
         return cache[endpoint]
-    runner = get(f'{base}/actions/runners/{rid}')
-    out = {'github': 'Unavailable (check gh login / runner permissions)'}
-    if isinstance(runner, dict):
-        out['github'] = ('Active' if runner.get('busy') else 'Idle') if runner.get('status')=='online' else 'Offline'
-    if len(scope)==2:
-        queue = get(f'{base}/actions/runs?status=queued&per_page=30')
+
+    runner, error = (get(f'{base}/actions/runners/{rid}') if rid.isdigit()
+                     else (None, 'Local runner ID is unavailable'))
+    # If the recorded ID is absent or stale, try matching the unique registered
+    # runner name. Do not mistake another runner for this one.
+    if not isinstance(runner, dict) and isinstance(name, str) and name and (
+            not rid.isdigit() or (error and error.startswith('HTTP 404'))):
+        page, list_error = get(f'{base}/actions/runners?per_page=100')
+        if isinstance(page, dict):
+            matches = [r for r in page.get('runners', []) if isinstance(r, dict)
+                       and r.get('name') == name]
+            if len(matches) == 1:
+                runner, error = matches[0], None
+            else:
+                error = 'Runner name not uniquely found in the first 100 registered runners'
+        elif list_error:
+            error = list_error
+    out = {'github': 'Unavailable'}
+    if isinstance(runner, dict) and runner.get('status') in ('online', 'offline'):
+        out['github'] = ('Active' if runner.get('busy') else 'Idle') if runner['status'] == 'online' else 'Offline'
+    else:
+        out['github_error'] = error or 'Unexpected runner API response'
+    # Queue permissions differ from runner administration permissions. Fetch
+    # independently, even if runner lookup fails or the local ID is missing.
+    if len(scope) == 2:
+        queue, queue_error = get(f'{base}/actions/runs?status=queued&per_page=30')
         out['queued'] = queue.get('total_count') if isinstance(queue, dict) else None
         out['queue_runs'] = [
             {k: run.get(k) for k in ('id', 'name', 'display_title', 'created_at', 'html_url', 'status')}
             for run in (queue.get('workflow_runs', []) if isinstance(queue, dict) else [])
         ]
+        if out['queued'] is None:
+            out['queue_error'] = queue_error or 'Unexpected workflow API response'
     return out
 
 
@@ -397,10 +457,12 @@ class Monitor:
                 if self.stop.is_set():
                     break
                 try:
-                    data = gh_data({'gitHubUrl': r['scope'], 'agentId': r.get('runner_id')}, cache, self.gh)
+                    data = gh_data({'gitHubUrl': r['scope'], 'agentId': r.get('runner_id'),
+                                    'agentName': r['name']}, cache, self.gh)
                     new[r['id']] = {**data, 'github_updated': time.time()}
                 except Exception:
-                    new[r['id']] = {'github': 'Unavailable', 'github_updated': time.time()}
+                    new[r['id']] = {'github': 'Unavailable', 'github_error': 'Unexpected GitHub polling error',
+                                    'github_updated': time.time()}
             with self.lock:
                 self.api = new
             self.stop.wait(60)
@@ -424,7 +486,7 @@ HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 :root{color-scheme:dark;--bg:#10151c;--panel:#181f29;--line:#303b49;--text:#e7edf5;--muted:#99a8bb;--blue:#70aafa;--green:#49d59a;--yellow:#f2c36a;--red:#ff8585}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px -apple-system,BlinkMacSystemFont,system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:end;gap:20px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:29px;margin:0 0 7px;letter-spacing:-.8px}h2{font-size:18px;margin:0;overflow-wrap:anywhere}h3{font-size:13px;color:var(--muted);margin:20px 0 10px;text-transform:uppercase;letter-spacing:.05em}.muted,small{color:var(--muted)}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:18px 0 24px}.tile,.runner{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px}.big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:15px}.top,.line{display:flex;justify-content:space-between;gap:12px;align-items:center}.status{font-size:12px;font-weight:700;border:1px solid currentColor;padding:4px 9px;border-radius:20px;white-space:nowrap}.Active,.Succeeded{color:var(--green)}.Listening,.Idle{color:var(--blue)}.Stopped,.Offline,.Failed{color:var(--red)}.Unknown,.Canceled,.Cancelled{color:var(--yellow)}.scope,.path{overflow-wrap:anywhere;margin-top:7px}.path{font-size:12px;color:var(--muted)}.bar{height:7px;border-radius:9px;background:#303b49;overflow:hidden;margin:8px 0 14px}.fill{background:var(--blue);height:100%;border-radius:9px}.job{padding:12px;background:#111922;border-radius:8px;overflow-wrap:anywhere}.history{margin-top:5px;max-height:250px;overflow:auto}.entry{display:grid;grid-template-columns:1fr auto;gap:5px 12px;padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.entry:last-child{border:0}.entry small{grid-column:1/-1}.foot{margin-top:20px;color:var(--muted);line-height:1.55}a{color:var(--blue)}.warning{color:var(--yellow);margin:12px 0}button{background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 12px;cursor:pointer}button:hover{border-color:var(--blue)}
 </style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local macOS runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header><section id="summary" class="summary"></section><div id="message" class="warning"></div><section id="runners" class="grid"></section><section id="extensions"></section><div class="foot">Local status is based on runner listener/worker processes; “Listening” does not guarantee GitHub connectivity. CPU is summed process CPU (% of one core); RAM is summed RSS and may include shared pages. History comes from the recent service stdout log, not all GitHub runs. GitHub queue counts, when enabled, are repository-wide queued workflows, not jobs assigned to this runner. Localhost only · remote hosts via SSH · management is opt-in.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return `${Math.floor(s/3600)?Math.floor(s/3600)+'h ':''}${Math.floor(s%3600/60)}m ${s%60}s`};let paused=false,working=false; $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
-function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);e.dataset.runnerId=r.id;add(e,'small',r.host,'muted');add(top,'span',r.status,'status '+r.status);add(e,'div',r.project||r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(r.cores||d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job){add(job,'div',r.job.project||'Unknown project','path');add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path')}add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',j.project||(r.repository_scoped?r.project:'Unknown project'));add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
+function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);e.dataset.runnerId=r.id;add(e,'small',r.host,'muted');add(top,'span',r.status,'status '+r.status);add(e,'div',r.project||r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(r.cores||d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.github_error)add(e,'div',r.github_error,'warning');if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path');if(r.queue_error)add(e,'div','Queue: '+r.queue_error,'warning')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job){add(job,'div',r.job.project||'Unknown project','path');add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path')}add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',j.project||(r.repository_scoped?r.project:'Unknown project'));add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
 async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();render(data);window.runnerExtras?.(data)}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}refresh();setInterval(refresh,2000);
 </script><script src="/dashboard.js"></script></body></html>'''
 
