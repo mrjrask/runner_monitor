@@ -416,7 +416,7 @@
         for(const action of (compact?['start','stop']:['start','stop','restart'])){
             const b=append(group,'button',action[0].toUpperCase()+action.slice(1));
             b.dataset.focusKey='control-'+r.id+'-'+action+(compact?'-row':'');
-            b.setAttribute('aria-label',action+' '+(r.project||r.name));
+            if(compact)b.setAttribute('aria-label',action+' '+(r.project||r.name));
             b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github!=='Idle');
             b.onclick=()=>control(r,action);
         }
