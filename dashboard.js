@@ -45,6 +45,7 @@
         }
         policySaving = true;
         workerSave.disabled = true;
+        workerInput.disabled = true;
         try {
             const response = await fetch('/api/ci-policy', {
                 method: 'POST', headers: {'Content-Type': 'application/json',
@@ -54,12 +55,14 @@
             const data = await response.json();
             if (!response.ok) throw Error(data.message || 'Save failed');
             workerInput.value = data.workers;
+            if(latest.ci_policy) latest.ci_policy.workers=data.workers;
             policyDirty = false;
             policyNotice.textContent = data.message;
         } catch (e) {
             policyNotice.textContent = e.message;
         } finally {
             policySaving = false;
+            workerInput.disabled = !latest.ci_policy?.manageable;
             workerSave.disabled = !latest.ci_policy?.manageable;
         }
     };
@@ -107,7 +110,8 @@
     const range = append(historical, 'div', undefined, 'range');
     const day = append(range, 'button', '24 hours', 'selected');
     const week = append(range, 'button', '7 days');
-    const chartLabel = append(range, 'label', 'Runner ');
+    const chartLabel = append(historical, 'label', 'Runner ');
+    chartLabel.className='history-controls';
     const chartRunner = append(chartLabel, 'select');
     chartRunner.setAttribute('aria-label','Chart runner');
     const plotList = append(historical, 'div');
@@ -134,6 +138,8 @@
             viewButtons.get(id).setAttribute('aria-pressed',String(id===key));
         }
         if(['jobs','stats','charts','alerts'].includes(key)) {
+            const panel=views.find(v=>v[0]===key)[2];
+            panel.insertBefore(range,panel.children[1]||null);
             renderHistory();
             refreshHistory();
         }
@@ -147,6 +153,7 @@
         button.onclick = () => selectView(key);
         viewButtons.set(key,button);
     }
+    history.insertBefore(range,history.children[1]||null);
 
     function chart(parent, points, metric, color, label, max) {
         const wrap = append(parent, 'div', undefined, 'plot');
@@ -336,7 +343,7 @@
         }
         append(queueList, 'p', 'Repository-wide workflow queues (up to 30 listed per repository), not job assignments to a specific runner. Wait age uses run creation time.', 'muted');
         viewButtons.get('hosts').textContent='Remote hosts'+((data.hosts||[]).length?' ('+data.hosts.length+')':'');
-        viewButtons.get('queue').textContent='Queue'+(scopes.size?' ('+[...scopes.values()].reduce((n,r)=>n+(Number.isFinite(r.queued)?r.queued:0),0)+')':'');
+        viewButtons.get('queue').textContent='Queue'+(scopes.size&&[...scopes.values()].every(r=>Number.isFinite(r.queued))?' ('+[...scopes.values()].reduce((n,r)=>n+r.queued,0)+')':'');
         refreshHistory();
     };
 })();
