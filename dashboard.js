@@ -181,7 +181,7 @@
             for(const input of Object.values(storageInputs))input.disabled=!manageable||storageBusy;
             cleanupButton.disabled=!manageable||storageBusy;
             storageSave.disabled=!manageable||storageBusy;
-            storageSummary.textContent='Internal free: '+gib(data.free_bytes)+' · Estimated recovered by idle cleanup: '+gib(data.recovered_bytes)+' · Updated: '+fmtTime(data.updated)+' · '+(data.message||'');
+            storageSummary.textContent='Internal free: '+gib(data.free_bytes)+' · Estimated recovered by CI and idle cleanup: '+gib(data.recovered_bytes)+' · Updated: '+fmtTime(data.updated)+' · '+(data.message||'');
             storageSummary.className=data.low_storage?'warning':'muted';
             storageTable.replaceChildren();
             const table=append(storageTable,'table',undefined,'data-table');
@@ -202,9 +202,9 @@
                 chart(plots,points,'cache','#49d59a','Cache GiB',Math.max(1,Math.ceil(Math.max(...points.map(p=>p.cache||0)))),168);
             }
             cleanupHistory.replaceChildren();
-            append(cleanupHistory,'h3','Recent idle cleanup results');
-            for(const event of data.events||[])append(cleanupHistory,'p',fmtTime(event.stamp)+' · '+event.project+' · '+gib(event.recovered_bytes)+' recovered (estimate) · '+event.result);
-            if(!(data.events||[]).length)append(cleanupHistory,'p','No idle maintenance events yet.','muted');
+            append(cleanupHistory,'h3','Recent cleanup results');
+            for(const event of data.events||[])append(cleanupHistory,'p',fmtTime(event.stamp)+' · '+event.project+' · '+(event.source||'Maintenance')+' · '+gib(event.recovered_bytes)+' recovered (estimate) · '+event.result);
+            if(!(data.events||[]).length)append(cleanupHistory,'p','No cleanup events recorded yet.','muted');
         }catch(e){storageNotice.textContent=e.message}
         finally{storageFetching=false}
     }
