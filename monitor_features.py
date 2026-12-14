@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DAY = 86400
 
@@ -41,6 +42,19 @@ def remote_snapshot(alias):
     return data
 
 
+def repository_project(scope):
+    """Return a project only for an actual repository URL."""
+    try:
+        url = urlsplit(str(scope))
+        parts = url.path.strip("/").split("/")
+        if (url.scheme in ("https", "http") and url.hostname == "github.com"
+                and len(parts) == 2 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", p) for p in parts)):
+            return "/".join(parts)
+    except ValueError:
+        pass
+    return "Unknown project"
+
+
 class History:
     def __init__(self, path):
         self.path = Path(path)
@@ -58,6 +72,15 @@ class History:
                 CREATE TABLE IF NOT EXISTS alerts(
                     id INTEGER PRIMARY KEY, stamp REAL, runner TEXT, message TEXT);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "project" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN project TEXT NOT NULL DEFAULT 'Unknown project'")
+                # Existing repo URLs are safe to migrate without inferring a
+                # repository from a shared organization runner or its name.
+                for (scope,) in db.execute("SELECT DISTINCT scope FROM jobs").fetchall():
+                    project = repository_project(scope)
+                    if project != "Unknown project":
+                        db.execute("UPDATE jobs SET project=? WHERE scope=?", (project, scope))
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -76,8 +99,17 @@ class History:
                     db.execute("INSERT OR IGNORE INTO samples VALUES (?,?,?,?,?)",
                                (key, bucket, r["cpu"], r["ram"], int(r["status"] == "Active")))
                 for j in r.get("history", []):
-                    db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?,?)",
-                               (key, r["scope"], j["name"], j["finished"], j["result"], j.get("duration")))
+                    project = j.get("project") or repository_project(r["scope"])
+                    db.execute("""
+                        INSERT INTO jobs(runner,scope,name,finished,result,duration,project)
+                        VALUES (?,?,?,?,?,?,?)
+                        ON CONFLICT(runner,name,finished,result) DO UPDATE SET
+                            scope=CASE WHEN jobs.scope IN ('Unknown','') AND excluded.project != 'Unknown project'
+                                THEN excluded.scope ELSE jobs.scope END,
+                            project=CASE WHEN jobs.project IN ('Unknown project','') 
+                                THEN excluded.project ELSE jobs.project END,
+                            duration=COALESCE(jobs.duration, excluded.duration)
+                        """, (key, r["scope"], j["name"], j["finished"], j["result"], j.get("duration"), project))
                 old = db.execute("SELECT state FROM states WHERE runner=?", (key,)).fetchone()
                 if old and old[0] != state:
                     if state in ("Stopped", "Offline", "Unknown") or old[0] in ("Stopped", "Offline", "Unknown"):
@@ -107,6 +139,10 @@ class History:
                        AVG(duration), COUNT(duration)
                 FROM jobs WHERE finished >= ? GROUP BY scope ORDER BY scope
                 """, (cutoff,)).fetchall()
+            recent_jobs = db.execute("""
+                SELECT runner, project, name, finished, result, duration
+                FROM jobs WHERE finished >= ? ORDER BY finished DESC LIMIT 200
+                """, (cutoff,)).fetchall()
             alerts = db.execute("SELECT id,stamp,message FROM alerts ORDER BY id DESC LIMIT 100").fetchall()
         series = {}
         for key, stamp, cpu, ram, active, count in samples:
@@ -116,6 +152,9 @@ class History:
                 "stats": [{"scope": scope, "completed": count, "success": success,
                            "average_seconds": average, "timed_jobs": timed}
                           for scope, count, success, average, timed in jobs],
+                "jobs": [{"runner": runner, "project": project, "name": name,
+                          "finished": finished, "result": result, "duration": duration}
+                         for runner, project, name, finished, result, duration in recent_jobs],
                 "alerts": [{"id": i, "stamp": stamp, "message": msg} for i, stamp, msg in alerts]}
 
 
