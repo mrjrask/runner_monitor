@@ -84,6 +84,17 @@ def worker_count(path=None, cores=None):
         return default
 
 
+def configured_minimum(path=None):
+    try:
+        data = json.loads((path or Path.home() / ".config/runner-monitor/ci-policy.json").read_text())
+        value = data.get("min_free_gib")
+        if type(value) is int and 10 <= value <= 10000:
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 10
+
+
 def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
     lock_dir = lock_dir or Path.home() / ".local/share/ci-host-locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -116,7 +127,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                 previous[sig] = signal.signal(sig, interrupted)
             if cleanup:
                 clean(root)
-            require_space(root, minimum)
+            require_space(root, max(minimum, configured_minimum()))
             # Child inherits the lock so abrupt termination of this wrapper
             # alone cannot permit a competing build while the child runs.
             workers = worker_count()
