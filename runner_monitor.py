@@ -584,9 +584,9 @@ function render(d){
     $('updated').textContent='Updated '+clock(d.updated);
     $('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');
     const sum=$('summary');sum.replaceChildren();const scopes=new Map();
-    for(const r of rs)if(r.scope&&Number.isFinite(r.queued)&&(!scopes.has(r.scope)||(r.github_updated||0)>(scopes.get(r.scope).github_updated||0)))scopes.set(r.scope,r);
-    const queued=[...scopes.values()].reduce((a,r)=>a+r.queued,0);
-    for(const [label,v,cls] of [['Runners',rs.length,''],['Active',rs.filter(x=>x.status==='Active').length,'Active'],['Listening',rs.filter(x=>x.status==='Listening').length,'Listening'],['Needs attention',rs.filter(attention).length,'Unknown'],['Queued workflows',scopes.size?queued:'—',''],['Runner RSS',rs.length&&rs.every(x=>x.ram!=null)?fmt(rs.reduce((a,x)=>a+x.ram,0))+' MB':'—','']]){const e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big '+cls)}
+    for(const r of rs)if(r.scope&&r.queued!==undefined&&(!scopes.has(r.scope)||(r.github_updated||0)>(scopes.get(r.scope).github_updated||0)))scopes.set(r.scope,r);
+    const queued=scopes.size&&[...scopes.values()].every(r=>Number.isFinite(r.queued))?[...scopes.values()].reduce((a,r)=>a+r.queued,0):'—';
+    for(const [label,v,cls] of [['Runners',rs.length,''],['Active',rs.filter(x=>x.status==='Active').length,'Active'],['Listening',rs.filter(x=>x.status==='Listening').length,'Listening'],['Needs attention',rs.filter(attention).length,'Unknown'],['Queued workflows',queued,''],['Runner RSS',rs.length&&rs.every(x=>x.ram!=null)?fmt(rs.reduce((a,x)=>a+x.ram,0))+' MB':'—','']]){const e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big '+cls)}
     renderTable(d);
 }
 function renderTable(d){
