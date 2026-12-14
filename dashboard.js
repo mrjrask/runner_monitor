@@ -31,6 +31,8 @@
     const plotList = append(historical, 'div');
     const stats = section('Repository job statistics');
     const statsList = append(stats, 'div', undefined, 'table-wrap');
+    const history = section('Completed job history');
+    const historyList = append(history, 'div', undefined, 'table-wrap');
     const alerts = section('Availability alerts');
     const alertList = append(alerts, 'div', undefined, 'alerts');
     const notice = el('div', '', 'notice');
@@ -112,6 +114,19 @@
             for (const val of [row.scope, row.completed, row.success, row.completed ? (100 * row.success / row.completed).toFixed(1) + '%' : '—', dur(row.average_seconds), row.timed_jobs]) append(tr, 'td', val);
         }
         append(statsList, 'p', 'Based on locally observed completion logs, not all GitHub runs. The average includes only jobs with known durations.', 'muted');
+        historyList.replaceChildren();
+        const jobTable = append(historyList, 'table', undefined, 'data-table');
+        const jobHead = append(append(jobTable, 'thead'), 'tr');
+        for (const label of ['Project', 'Job', 'Runner', 'Result', 'Completed', 'Duration']) append(jobHead, 'th', label);
+        const jobBody = append(jobTable, 'tbody');
+        for (const j of report.jobs || []) {
+            const tr = append(jobBody, 'tr');
+            const runner = (latest.runners || []).find(r => r.id === j.runner);
+            for (const val of [j.project, j.name, runner ? runner.name + ' · ' + runner.host : j.runner,
+                               j.result, fmtTime(j.finished), dur(j.duration)]) append(tr, 'td', val);
+        }
+        if (!(report.jobs || []).length) append(historyList, 'p', 'No completed jobs in this time range.', 'muted');
+        append(historyList, 'p', 'Up to 200 most recent observed jobs in the selected time range. Shared runner jobs may have an unknown project.', 'muted');
         alertList.replaceChildren();
         if (!report.alerts.length) append(alertList, 'p', 'No recorded availability transitions.', 'muted');
         for (const a of report.alerts) append(alertList, 'p', fmtTime(a.stamp) + ' · ' + a.message);
