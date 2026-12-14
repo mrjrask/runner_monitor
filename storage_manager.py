@@ -172,6 +172,22 @@ def diagnostic_logs(root, retention, now=None):
             if stamp < now - retention * 86400]
 
 
+def guard_statistics(path=None):
+    path = path or LOCK_PATH.parent / "cleanup.sqlite3"
+    if not path.is_file():
+        return 0, []
+    try:
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+            total = db.execute("SELECT COALESCE(SUM(recovered),0) FROM cleanup_totals").fetchone()[0]
+            events = [{"stamp": s, "project": p, "recovered_bytes": b, "result": r, "source": "CI"}
+                      for s, p, b, r in db.execute(
+                          "SELECT stamp,project,recovered,result FROM cleanup_events ORDER BY id DESC LIMIT 30")]
+        return total, events
+    except (OSError, sqlite3.Error):
+        return 0, []
+
+
+
 class Storage:
     def __init__(self, database, policy, idle_check, control_lock=None):
         self.database = database
@@ -302,7 +318,11 @@ class Storage:
             events = [{"stamp": s, "project": p, "recovered_bytes": b, "result": r}
                       for s, p, b, r in db.execute(
                           "SELECT stamp,project,recovered,result FROM cleanup_events ORDER BY id DESC LIMIT 30")]
+        ci_recovered, ci_events = guard_statistics()
+        events = sorted([{**e, "source": "Idle maintenance"} for e in events] + ci_events,
+                        key=lambda e: e["stamp"], reverse=True)[:30]
         with self.lock:
-            self.snapshot = {"runners": rows, "history": history, "recovered_bytes": recovered,
+            self.snapshot = {"runners": rows, "history": history, "recovered_bytes": recovered + ci_recovered,
+                             "ci_recovered_bytes": ci_recovered, "idle_recovered_bytes": recovered,
                              "events": events, "message": message, "updated": time.time(),
                              "free_bytes": free, "low_storage": free < policy["low_free_gib"] * GIB}
