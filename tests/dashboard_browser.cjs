@@ -30,7 +30,9 @@ const {chromium} = require('playwright');
             ci_policy:{workers:4,max_workers:15,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
             stats:[],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
-        let saved=null,historyHours=null;
+        let saved=null,historyHours=null,controlRequest=null;
+        await page.route('**/api/control',route=>{controlRequest=route.request().postDataJSON();return route.fulfill({json:{message:'Request completed'}})});
+        await page.route('**/api/storage',route=>route.fulfill({json:{runners:[],history:[],events:[],recovered_bytes:0,free_bytes:30*1073741824,policy:{auto_cleanup:true,idle_minutes:10,low_free_gib:25,min_free_gib:10,log_retention_days:14}}}));
         await page.route('**/api/status',route=>route.fulfill({json:snapshot}));
         await page.route('**/api/history?*',route=>{
             historyHours=new URL(route.request().url()).searchParams.get('hours');
@@ -46,6 +48,15 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        assert.equal(await page.getByRole('button',{name:'Stop all',exact:true}).isEnabled(),true);
+        assert.equal(await page.getByRole('button',{name:'stop mrjrask/ski',exact:true}).isDisabled(),true);
+        page.once('dialog',dialog=>dialog.accept());
+        await page.getByRole('button',{name:'Stop all',exact:true}).click();
+        await page.getByText('Request completed',{exact:true}).waitFor();
+        assert.deepEqual(controlRequest,{id:'all',action:'stop'});
+        await page.getByRole('button',{name:'Storage',exact:true}).click();
+        await page.getByText('Runner storage management',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'Completed jobs'}).click();
         assert.match(await page.locator('#runners tr').first().innerText(),/mrjrask\/ski/);
         const bounds=await page.locator('.runner-table').boundingBox();
         assert.ok(bounds.height<440,'seven runner rows must stay compact');
