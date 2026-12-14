@@ -186,3 +186,10 @@ python3 register_runners.py apex --base "/Volumes/CI-SSD/github-runners" --confi
 
 Choose your actual volume name. The whole new runner and its checkout/work directory will reside on the external drive; simulator data and system temporary storage may remain internal. The utility refuses a missing mount. Keep the drive connected while the service runs. Existing runners are never moved automatically.
 
+
+
+## Compact dashboard
+
+The overview shows host health, runner totals and the persistent CI worker setting. The runner table presents one row per registration, with local and GitHub status, active job, CPU (percent of one core), RSS, repository queue and most recent observed result. Active runners and failures are prioritized by default; search, status filters and sorting remain selected during refresh.
+
+Choose **View** on a runner to open its identity, management controls and recent service-log history. Choose **Close** or **Hide** to collapse it. The lower tabs switch between completed jobs, statistics, per-runner charts, queue details, alerts and remote hosts. Historical views share a 24-hour/7-day range selector. The dashboard continues to poll the local read-only APIs and uses the existing authenticated management endpoints; no runner service configuration is changed by the redesign.

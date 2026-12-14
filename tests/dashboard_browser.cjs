@@ -1,0 +1,94 @@
+'use strict';
+// Browser regression check. All monitoring/control responses are mocked;
+// the real HTML and JavaScript are served by the monitor's localhost server.
+const assert = require('node:assert/strict');
+const {chromium} = require('playwright');
+
+(async () => {
+    const browser = await chromium.launch({headless:true});
+    try {
+        const page = await browser.newPage({viewport:{width:1440,height:900}});
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        const now = Date.now()/1000;
+        const names = ['desk_display','color','apex','hockey','ironline','riptide','ski'];
+        const runners = names.map((name,i)=>({
+            id:'r'+i, name:'emm5pro-'+name, display_name:'emm5pro-'+name,
+            host:'emm5pro.local', project:'mrjrask/'+name, scope:'https://github.com/mrjrask/'+name,
+            local:true, cores:15, repository_scoped:true, runner_id:i+1,
+            path:'/Users/test/github-runners/'+name,service:'actions.runner.'+name,
+            status:name==='ski'?'Active':'Listening',github:name==='ski'?'Active':'Idle',
+            cpu:name==='ski'?72.4:0,ram:name==='ski'?531:42,processes:3,
+            manageable:true,queued:0,github_updated:now,
+            job:name==='ski'?{name:'ios',project:'mrjrask/ski',started:now-40}:null,
+            history:[{name:'quality',result:name==='apex'?'Failed':'Succeeded',finished:now-60,duration:42,project:'mrjrask/'+name}]
+        }));
+        const snapshot={host:'emm5pro.local',cores:15,runners,hosts:[],updated:now,github_enabled:true,
+            host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
+                memory_free_percent:48,temperature_c:null,thermal_speed_limit_percent:null,
+                uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
+            ci_policy:{workers:4,max_workers:15,manageable:true}};
+        const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
+            stats:[],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
+        let saved=null,historyHours=null;
+        await page.route('**/api/status',route=>route.fulfill({json:snapshot}));
+        await page.route('**/api/history?*',route=>{
+            historyHours=new URL(route.request().url()).searchParams.get('hours');
+            return route.fulfill({json:report});
+        });
+        await page.route('**/api/ci-policy',route=>{
+            assert.equal(route.request().method(),'POST');
+            assert.ok(route.request().headers()['x-runner-control']);
+            saved=route.request().postDataJSON().workers;
+            snapshot.ci_policy.workers=saved;
+            return route.fulfill({json:{workers:saved,message:'Applies to the next guarded build'}});
+        });
+        await page.goto('http://127.0.0.1:18768/');
+        await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
+        assert.equal(await page.locator('#runners tr').count(),7);
+        assert.match(await page.locator('#runners tr').first().innerText(),/mrjrask\/ski/);
+        const bounds=await page.locator('.runner-table').boundingBox();
+        assert.ok(bounds.height<440,'seven runner rows must stay compact');
+        await page.getByRole('searchbox',{name:'Find a runner'}).fill('apex');
+        assert.equal(await page.locator('#runners tr').count(),1);
+        await page.getByRole('button',{name:'View details for mrjrask/apex'}).click();
+        await page.getByText('emm5pro-apex · Details').waitFor();
+        await page.getByRole('button',{name:'Restart',exact:true}).waitFor();
+        assert.match(await page.locator('#runner-detail').innerText(),/Failed/);
+        // A live refresh must not collapse a detail panel or lose filters.
+        await page.waitForTimeout(2300);
+        assert.equal(await page.locator('#runners tr').count(),1);
+        assert.ok(await page.locator('#runner-detail').isVisible());
+        await page.getByRole('button',{name:'Close',exact:true}).click();
+        assert.equal(await page.locator('#runner-detail').isVisible(),false);
+        await page.getByRole('searchbox',{name:'Find a runner'}).fill('');
+        await page.getByLabel('Filter runners').selectOption('active');
+        assert.equal(await page.locator('#runners tr').count(),1);
+        await page.getByLabel('Filter runners').selectOption('attention');
+        assert.match(await page.locator('#runners').innerText(),/mrjrask\/apex/);
+        await page.getByLabel('Filter runners').selectOption('all');
+        await page.getByRole('button',{name:'Workload charts'}).click();
+        await page.getByLabel('Chart runner').selectOption('r6');
+        await page.locator('#view-charts svg').first().waitFor();
+        assert.equal(await page.locator('#view-charts svg').count(),3);
+        await page.getByRole('button',{name:'7 days',exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector('#view-charts svg'));
+        assert.equal(historyHours,'168');
+        await page.getByRole('button',{name:'Completed jobs'}).click();
+        await page.locator('#view-jobs tbody tr').first().waitFor();
+        assert.equal(await page.locator('#view-jobs tbody tr').count(),7);
+        const workers=page.getByRole('spinbutton',{name:'Parallel test/build workers'});
+        await workers.fill('6');
+        await page.getByRole('button',{name:'Save workers'}).click();
+        await page.getByText('Applies to the next guarded build').waitFor();
+        assert.equal(saved,6);
+        assert.equal(await workers.inputValue(),'6');
+        await page.setViewportSize({width:390,height:844});
+        const fits=await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2);
+        assert.ok(fits,'narrow screens should scroll the table, not the entire page');
+        assert.deepEqual(errors,[]);
+        console.log('Compact dashboard browser regression passed');
+    } finally {
+        await browser.close();
+    }
+})().catch(error=>{console.error(error);process.exitCode=1});
