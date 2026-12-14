@@ -40,6 +40,44 @@ class InfrastructureTests(unittest.TestCase):
             self.assertTrue((root / ".build" / "tracked").exists())
             self.assertTrue((root / "personal.txt").exists())
 
+    def test_cleanup_retries_busy_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / ".build").mkdir()
+            with patch.object(ci_guard.subprocess, "run", side_effect=[
+                    Mock(returncode=1), Mock(returncode=0)]) as run, \
+                    patch.object(ci_guard.time, "sleep") as sleep:
+                self.assertTrue(ci_guard.clean(root))
+                self.assertEqual(run.call_count, 2)
+                sleep.assert_called_once_with(1)
+
+    def test_cleanup_failure_does_not_replace_build_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / ".build").mkdir()
+            with patch.object(ci_guard.subprocess, "run", return_value=Mock(returncode=1)), \
+                    patch.object(ci_guard.time, "sleep"):
+                self.assertFalse(ci_guard.clean(root))
+            with patch.object(ci_guard, "clean", return_value=False), \
+                    patch.object(ci_guard, "require_space"), \
+                    patch.object(ci_guard, "worker_count", return_value=3):
+                for code in (0, 7):
+                    self.assertEqual(ci_guard.run_locked(
+                        root, ["python3", "-c", f"raise SystemExit({code})"],
+                        10, 1, lock_dir=root), code)
+
+    def test_cleanup_does_not_follow_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            outside = root / "personal"
+            outside.mkdir()
+            (outside / "keep").write_text("keep")
+            (root / ".build").symlink_to(outside, target_is_directory=True)
+            with patch.object(ci_guard.subprocess, "run") as run:
+                self.assertTrue(ci_guard.clean(root))
+                run.assert_not_called()
+            self.assertTrue((outside / "keep").exists())
+
     def test_disk_metrics_deduplicate_volumes(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
