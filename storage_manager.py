@@ -173,10 +173,11 @@ def diagnostic_logs(root, retention, now=None):
 
 
 class Storage:
-    def __init__(self, database, policy, idle_check):
+    def __init__(self, database, policy, idle_check, control_lock=None):
         self.database = database
         self.policy = policy
         self.idle_check = idle_check
+        self.control_lock = control_lock or threading.Lock()
         self.lock = threading.Lock()
         self.snapshot = {"runners": [], "history": [], "recovered_bytes": 0,
                          "message": "Collecting storage inventory", "updated": None}
@@ -251,7 +252,7 @@ class Storage:
                 self.record(runner["project"], recovered + removed,
                             "Complete" if complete else "Deferred")
                 count += 1
-            return f"Idle cleanup checked {count} eligible runner(s); active/unverified runners skipped"
+            return f"Idle cleanup checked {count} eligible runner(s); online/active/unverified runners skipped; online builds clean in CI"
 
     def tick(self, runners, manageable):
         import shutil
@@ -259,7 +260,7 @@ class Storage:
         now = time.time()
         for runner in runners:
             rid = runner["id"]
-            if runner.get("status") in ("Listening", "Stopped") and runner.get("github") != "Active":
+            if runner.get("status") == "Stopped" and runner.get("manageable"):
                 self.idle_since.setdefault(rid, now)
             else:
                 self.idle_since.pop(rid, None)
@@ -268,8 +269,14 @@ class Storage:
             self.pending = False
         message = self.snapshot.get("message", "")
         if manageable and (manual or policy["auto_cleanup"] and now - self.last_auto >= 1800 and any(now - stamp >= policy["idle_minutes"] * 60 for stamp in self.idle_since.values())):
-            message = self.cleanup_idle(runners, policy, manual)
-            self.last_auto = now
+            if self.control_lock.acquire(blocking=False):
+                try:
+                    message = self.cleanup_idle(runners, policy, manual)
+                    self.last_auto = now
+                finally:
+                    self.control_lock.release()
+            else:
+                message = 'Cleanup deferred: service control in progress'
         rows = []
         for runner in runners:
             if not runner.get("local"):
