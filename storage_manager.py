@@ -224,7 +224,7 @@ class Storage:
             count = 0
             for runner in runners:
                 rid = runner["id"]
-                if not manual and time.time() - self.idle_since.get(rid, time.time()) < policy["idle_minutes"] * 60:
+                if not runner.get("manageable") or (not manual and time.time() - self.idle_since.get(rid, time.time()) < policy["idle_minutes"] * 60):
                     continue
                 checkout = verified_checkout(runner)
                 if checkout is None or not self.idle_check(runner):
@@ -267,7 +267,7 @@ class Storage:
             manual = self.pending
             self.pending = False
         message = self.snapshot.get("message", "")
-        if manageable and (manual or policy["auto_cleanup"] and now - self.last_auto >= 1800):
+        if manageable and (manual or policy["auto_cleanup"] and now - self.last_auto >= 1800 and any(now - stamp >= policy["idle_minutes"] * 60 for stamp in self.idle_since.values())):
             message = self.cleanup_idle(runners, policy, manual)
             self.last_auto = now
         rows = []
