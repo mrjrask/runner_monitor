@@ -231,6 +231,61 @@ def gh_data(config, cache, gh):
     return out
 
 
+def config_value(config, key, default=None):
+    """Runner settings have appeared with different JSON key capitalization."""
+    if not isinstance(config, dict):
+        return default
+    return next((v for k, v in config.items() if k.casefold() == key.casefold()
+                 and v is not None and v != ''), default)
+
+
+def project_identity(root, info, config):
+    """Prefer registered URLs; fall back to the standard service label.
+
+    A service label encodes owner-repo with a hyphen. It is not reversible
+    when the owner or repository contains hyphens, so only construct an API
+    URL when the split is unambiguous. A label alone is still useful for display.
+    """
+    raw = config_value(config, 'githubUrl', '')
+    if isinstance(raw, str):
+        try:
+            url = urlsplit(raw)
+            parts = url.path.strip('/').split('/')
+            if (url.scheme in ('https', 'http') and url.hostname == 'github.com'
+                    and len(parts) in (1, 2)
+                    and all(re.fullmatch(r'[A-Za-z0-9_.-]+', p) for p in parts)):
+                scope = 'https://github.com/' + '/'.join(parts)
+                return scope, '/'.join(parts) if len(parts) == 2 else parts[0] + ' (organization)', len(parts) == 2
+        except ValueError:
+            pass
+    label = info.get('label') or ''
+    if not label:
+        try:
+            label = (root / '.service').read_text().strip()
+        except OSError:
+            pass
+    if label.startswith('actions.runner.'):
+        tail = label.removeprefix('actions.runner.').removesuffix('.service').removesuffix('.plist')
+        agent = config_value(config, 'agentName', '')
+        registration = tail[:-(len(agent) + 1)] if isinstance(agent, str) and agent and tail.endswith('.' + agent) else ''
+        if registration and re.fullmatch(r'[A-Za-z0-9_.-]+', registration):
+            if registration.count('-') == 1:
+                owner, repo = registration.split('-', 1)
+                if owner and repo:
+                    return 'https://github.com/' + owner + '/' + repo, owner + '/' + repo, True
+            return 'Unknown', registration + ' (service)', False
+    return 'Unknown', 'Unknown project', False
+
+
+def annotate_jobs(active, history, project, repository_scoped):
+    # Organization runners can execute jobs from multiple repositories; the
+    # listener completion log alone does not establish the actual repository.
+    name = project if repository_scoped else 'Unknown project'
+    if active is not None:
+        active = {**active, 'project': name}
+    return active, [{**j, 'project': name} for j in history]
+
+
 def local_snapshot(args):
     rows = process_table()
     host = socket.gethostname()
@@ -239,11 +294,14 @@ def local_snapshot(args):
         config = read_json(root / '.runner')
         listener, worker, cpu, ram, count = runner_processes(root, info, rows or {})
         active, history = events(root, info)
+        scope, project, repository_scoped = project_identity(root, info, config)
+        active, history = annotate_jobs(active, history, project, repository_scoped)
         status = 'Unknown' if rows is None else 'Active' if worker else 'Listening' if listener else 'Stopped'
         runners.append({
             'id': runner_id(host, str(root)), 'host': host, 'local': True, 'cores': os.cpu_count() or 1,
-            'name': config.get('agentName', root.name), 'scope': config.get('gitHubUrl', 'Unknown'),
-            'runner_id': config.get('agentId'), 'path': str(root),
+            'name': config_value(config, 'agentName', root.name), 'scope': scope,
+            'project': project, 'repository_scoped': repository_scoped,
+            'runner_id': config_value(config, 'agentId'), 'path': str(root),
             'service': info.get('label') or 'Manual / unregistered service',
             'status': status, 'cpu': cpu if rows is not None else None,
             'ram': ram if rows is not None else None, 'processes': count,
@@ -350,7 +408,7 @@ HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 :root{color-scheme:dark;--bg:#10151c;--panel:#181f29;--line:#303b49;--text:#e7edf5;--muted:#99a8bb;--blue:#70aafa;--green:#49d59a;--yellow:#f2c36a;--red:#ff8585}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px -apple-system,BlinkMacSystemFont,system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:30px 24px}header{display:flex;justify-content:space-between;align-items:end;gap:20px;flex-wrap:wrap;margin-bottom:24px}h1{font-size:29px;margin:0 0 7px;letter-spacing:-.8px}h2{font-size:18px;margin:0;overflow-wrap:anywhere}h3{font-size:13px;color:var(--muted);margin:20px 0 10px;text-transform:uppercase;letter-spacing:.05em}.muted,small{color:var(--muted)}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:18px 0 24px}.tile,.runner{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px}.big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:15px}.top,.line{display:flex;justify-content:space-between;gap:12px;align-items:center}.status{font-size:12px;font-weight:700;border:1px solid currentColor;padding:4px 9px;border-radius:20px;white-space:nowrap}.Active,.Succeeded{color:var(--green)}.Listening,.Idle{color:var(--blue)}.Stopped,.Offline,.Failed{color:var(--red)}.Unknown,.Canceled,.Cancelled{color:var(--yellow)}.scope,.path{overflow-wrap:anywhere;margin-top:7px}.path{font-size:12px;color:var(--muted)}.bar{height:7px;border-radius:9px;background:#303b49;overflow:hidden;margin:8px 0 14px}.fill{background:var(--blue);height:100%;border-radius:9px}.job{padding:12px;background:#111922;border-radius:8px;overflow-wrap:anywhere}.history{margin-top:5px;max-height:250px;overflow:auto}.entry{display:grid;grid-template-columns:1fr auto;gap:5px 12px;padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.entry:last-child{border:0}.entry small{grid-column:1/-1}.foot{margin-top:20px;color:var(--muted);line-height:1.55}a{color:var(--blue)}.warning{color:var(--yellow);margin:12px 0}button{background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:8px 12px;cursor:pointer}button:hover{border-color:var(--blue)}
 </style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local macOS runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header><section id="summary" class="summary"></section><div id="message" class="warning"></div><section id="runners" class="grid"></section><section id="extensions"></section><div class="foot">Local status is based on runner listener/worker processes; “Listening” does not guarantee GitHub connectivity. CPU is summed process CPU (% of one core); RAM is summed RSS and may include shared pages. History comes from the recent service stdout log, not all GitHub runs. GitHub queue counts, when enabled, are repository-wide queued workflows, not jobs assigned to this runner. Localhost only · remote hosts via SSH · management is opt-in.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return `${Math.floor(s/3600)?Math.floor(s/3600)+'h ':''}${Math.floor(s%3600/60)}m ${s%60}s`};let paused=false,working=false; $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
-function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);e.dataset.runnerId=r.id;add(e,'small',r.host,'muted');add(top,'span',r.status,'status '+r.status);add(e,'div',r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(r.cores||d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job)add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path');add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
+function render(d){let rs=d.runners||[];$('host').textContent=`${d.host||'Mac'} · ${d.cores||'—'} logical cores · ${d.github_enabled?'GitHub API enabled':'Local monitoring'}`;$('updated').textContent='Updated '+clock(d.updated);$('message').textContent=d.message||(d.github_requested&&!d.github_enabled?'GitHub CLI not found. Local monitoring remains available.':'');let sum=$('summary');sum.replaceChildren();for(let [label,v] of [['Runners',rs.length],['Active',rs.filter(x=>x.status==='Active').length],['Listening',rs.filter(x=>x.status==='Listening').length],['Stopped',rs.filter(x=>x.status==='Stopped').length],['CPU (core %)',rs.some(x=>x.cpu==null)?'—':fmt(rs.reduce((a,x)=>a+(x.cpu||0),0).toFixed(1))],['Runner RSS',fmt(rs.reduce((a,x)=>a+(x.ram||0),0))+' MB']]){let e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big')}let parent=$('runners');let scroll=new Map([...parent.querySelectorAll('.history')].map(e=>[e.dataset.path,e.scrollTop]));parent.replaceChildren();for(let r of rs){let e=add(parent,'article',undefined,'runner'),top=add(e,'div',undefined,'top');add(top,'h2',r.name);e.dataset.runnerId=r.id;add(e,'small',r.host,'muted');add(top,'span',r.status,'status '+r.status);add(e,'div',r.project||r.scope,'scope');add(e,'div',r.path,'path');add(e,'div',r.service,'path');add(e,'h3','Local workload');let l=add(e,'div',undefined,'line');add(l,'span','CPU');add(l,'strong',fmt(r.cpu)+'%');let bar=add(e,'div',undefined,'bar');add(bar,'div',undefined,'fill').style.width=Math.min(100,(r.cpu||0)/(r.cores||d.cores||1))+'%';l=add(e,'div',undefined,'line');add(l,'span','Memory (RSS)');add(l,'strong',fmt(r.ram)+' MB');l=add(e,'div',undefined,'line');add(l,'span','Processes');add(l,'strong',fmt(r.processes));if(r.github!==undefined){add(e,'h3','GitHub status');l=add(e,'div',undefined,'line');add(l,'span',r.github,' '+r.github);add(l,'small',clock(r.github_updated));if(r.queued!==undefined)add(e,'div','Queued repository workflows: '+fmt(r.queued),'path')}add(e,'h3','Current job');let job=add(e,'div',undefined,'job');add(job,'strong',r.job?r.job.name:r.status==='Active'?'Worker active · job name unavailable':'No active worker');if(r.job){add(job,'div',r.job.project||'Unknown project','path');add(job,'div',duration(Date.now()/1000-r.job.started)+' elapsed','path')}add(e,'h3','Recent completed jobs');let h=add(e,'div',undefined,'history');h.dataset.path=r.path;if(!r.history.length)add(h,'div','No recent completion events in service logs.','muted');for(let j of r.history){let z=add(h,'div',undefined,'entry');add(z,'strong',j.name);add(z,'span',j.result,j.result);add(z,'small',j.project||(r.repository_scoped?r.project:'Unknown project'));add(z,'small',clock(j.finished)+' · '+duration(j.duration))}h.scrollTop=scroll.get(r.path)||0}}
 async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();render(data);window.runnerExtras?.(data)}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}refresh();setInterval(refresh,2000);
 </script><script src="/dashboard.js"></script></body></html>'''
 
