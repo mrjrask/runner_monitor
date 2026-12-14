@@ -58,3 +58,30 @@ jobs:
         run: |
           python runner_monitor.py --snapshot --config "${{ runner.temp }}/no-monitor-config.json" > "${{ runner.temp }}/monitor-snapshot.json"
           python -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1]))["runners"], list)' "${{ runner.temp }}/monitor-snapshot.json"
+
+  dashboard-browser:
+    name: Compact dashboard browser smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install isolated browser test tooling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui-test" --no-save playwright@1.56.1
+          "$RUNNER_TEMP/ui-test/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify real dashboard with mocked runner data
+        run: |
+          python runner_monitor.py --no-browser --port 18768 --summary-port 0 --config "$RUNNER_TEMP/ui-config.json" --state "$RUNNER_TEMP/ui-state" > "$RUNNER_TEMP/ui-server.log" 2>&1 &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18768/ >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18768/ >/dev/null
+          NODE_PATH="$RUNNER_TEMP/ui-test/node_modules" node tests/dashboard_browser.cjs
