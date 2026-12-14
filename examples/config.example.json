@@ -1,0 +1,10 @@
+{
+  "root": [],
+  "remote": [],
+  "github": false,
+  "manage": false,
+  "notify": false,
+  "port": 8768,
+  "summary_port": 8769,
+  "interval": 3
+}
