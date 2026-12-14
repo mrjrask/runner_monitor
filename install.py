@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,19 @@ def install(args, home):
         settings["remote"] = list(dict.fromkeys(settings.get("remote", []) + args.remote))
     if args.root:
         settings["root"] = list(dict.fromkeys(settings.get("root", []) + args.root))
+    if getattr(args, "project", None):
+        projects = settings.get("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("projects must be a mapping")
+        for entry in args.project:
+            path, separator, project = entry.partition("=")
+            if not separator or not path or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", project):
+                raise ValueError("--project requires RUNNER_PATH=OWNER/REPOSITORY")
+            root = Path(path).expanduser().resolve()
+            if not (root / ".runner").is_file():
+                raise ValueError("No configured runner at " + str(root))
+            projects[str(root)] = project
+        settings["projects"] = projects
     if args.port is not None:
         settings["port"] = args.port
     if args.summary_port is not None:
@@ -136,6 +150,7 @@ def main():
     add.add_argument("--notify", action="store_true")
     add.add_argument("--remote", action="append", default=[])
     add.add_argument("--root", action="append", default=[])
+    add.add_argument("--project", action="append", default=[], help="Dedicated runner path=owner/repository; repeatable")
     add.add_argument("--port", type=int)
     add.add_argument("--summary-port", type=int)
     remove = sub.add_parser("uninstall")
