@@ -147,7 +147,7 @@
         finally{storageBusy=false;storageLast=0;refreshStorage(true)}
     }
     cleanupButton.onclick=()=>{
-        if(confirm('Clean only verified idle runner build caches and expired diagnostic logs? Active and unverified runners are skipped. No simulator data will be deleted.'))
+        if(confirm('Clean verified disabled/stopped runner build caches and expired diagnostic logs? Online runners clean their caches in CI. No simulator data will be deleted.'))
             storagePost({action:'cleanup'});
     };
     storageSave.onclick=()=>{
@@ -192,7 +192,7 @@
                 const tr=append(body,'tr');
                 for(const v of [row.project,gib(row.total_bytes),gib(row.workspace_bytes),gib(row.cache_bytes),gib(row.log_bytes),row.eligible?'Verified workspace':'Unverified / not yet built'])append(tr,'td',v);
             }
-            append(storageTable,'p','Allocated size estimates; cache sizes may include protected files. Cleanup never follows symbolic links.','muted');
+            append(storageTable,'p','Allocated size estimates; direct idle cleanup requires stopped/disabled services. Online CI cleans its own caches. Cache sizes may include protected files.','muted');
             storageChart.replaceChildren();
             const points=(data.history||[]).map(p=>({stamp:p.stamp,free:p.free_bytes/1073741824,cache:p.cache_bytes==null?null:p.cache_bytes/1073741824}));
             if(points.length){
@@ -392,30 +392,32 @@
     week.onclick = () => setRange(168);
 
     async function control(r, action) {
-        if (pending || !confirm(action + ' ' + (r.display_name || r.name) + '? Active jobs will be refused when detected. A job may arrive concurrently.')) return;
-        pending = true;
-        notice.textContent = 'Requesting ' + action + '…';
+        const bulk=r===null, target=bulk?'all local runner services':(r.display_name||r.name);
+        if (pending) return;
+        if (action!=='start' && !confirm(action.toUpperCase()+' '+target+'? Active or unknown jobs are skipped. A job may arrive concurrently; stopped services stay disabled until started.')) return;
+        if (action==='start' && bulk && !confirm('Start all manageable local runner services?')) return;
+        pending=true;
+        notice.textContent='Requesting '+action+' for '+target+'…';
+        window.redraw?.();
         try {
-            const response = await fetch('/api/control', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json', 'X-Runner-Control': document.querySelector('meta[name=control-token]').content},
-                body: JSON.stringify({id: r.id, action})
-            });
-            const data = await response.json();
-            notice.textContent = data.message;
-        } catch (e) {
-            notice.textContent = 'Management request failed: ' + e.message;
-        } finally {
-            pending = false;
-            window.redraw?.();
-        }
+            const response=await fetch('/api/control',{method:'POST',
+                headers:{'Content-Type':'application/json','X-Runner-Control':document.querySelector('meta[name=control-token]').content},
+                body:JSON.stringify({id:bulk?'all':r.id,action})});
+            const data=await response.json();
+            notice.textContent=data.message||(response.ok?'Request completed':'Request failed');
+        }catch(e){notice.textContent='Management request failed: '+e.message}
+        finally{pending=false;window.redraw?.()}
     }
-    window.runnerControls = (parent,r) => {
-        const group = append(parent, 'div', undefined, 'controls');
-        for (const action of ['start','stop','restart']) {
+    window.runnerControlPending=()=>pending;
+    window.runnerBulkControl=action=>control(null,action);
+    window.runnerControls=(parent,r,compact=false)=>{
+        const group=append(parent,'div',undefined,'controls');
+        if(compact)group.style.cssText='margin:0;flex-wrap:nowrap';
+        for(const action of (compact?['start','stop']:['start','stop','restart'])){
             const b=append(group,'button',action[0].toUpperCase()+action.slice(1));
-            b.dataset.focusKey='control-'+r.id+'-'+action;
-            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github==='Active');
+            b.dataset.focusKey='control-'+r.id+'-'+action+(compact?'-row':'');
+            b.setAttribute('aria-label',action+' '+(r.project||r.name));
+            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github!=='Idle');
             b.onclick=()=>control(r,action);
         }
     };
