@@ -94,7 +94,7 @@
             const points = report.series[r.id] || [];
             seen.add(r.id);
             const panel = append(plotList, 'div', undefined, 'extension');
-            append(panel, 'h3', r.name + ' · ' + r.host);
+            append(panel, 'h3', (r.display_name || r.name) + ' · ' + r.host);
             if (!points.length) {
                 append(panel, 'p', 'History appears as samples accumulate.', 'muted');
                 continue;
@@ -122,7 +122,7 @@
         for (const j of report.jobs || []) {
             const tr = append(jobBody, 'tr');
             const runner = (latest.runners || []).find(r => r.id === j.runner);
-            for (const val of [j.project, j.name, runner ? runner.name + ' · ' + runner.host : j.runner,
+            for (const val of [j.project, j.name, runner ? (runner.display_name || runner.name) + ' · ' + runner.host : j.runner,
                                j.result, fmtTime(j.finished), dur(j.duration)]) append(tr, 'td', val);
         }
         if (!(report.jobs || []).length) append(historyList, 'p', 'No completed jobs in this time range.', 'muted');
@@ -161,7 +161,7 @@
     week.onclick = () => setRange(168);
 
     async function control(r, action) {
-        if (pending || !confirm(action + ' ' + r.name + '? Active jobs will be refused when detected. A job may arrive concurrently.')) return;
+        if (pending || !confirm(action + ' ' + (r.display_name || r.name) + '? Active jobs will be refused when detected. A job may arrive concurrently.')) return;
         pending = true;
         notice.textContent = 'Requesting ' + action + '…';
         try {
