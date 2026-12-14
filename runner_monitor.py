@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
 from ci_guard import worker_count
-from storage_manager import Storage, DEFAULTS, save_policy
+from storage_manager import Storage, DEFAULTS, save_policy, settings
 
 CONFIG_DIR = Path.home() / '.config/runner-monitor'
 STATE_DIR = Path.home() / '.local/state/runner-monitor'
@@ -446,6 +446,7 @@ class Monitor:
                     self.snapshot = {**local, 'runners': runners, 'hosts': hosts,
                                      'github_enabled': bool(self.gh), 'github_requested': self.args.github,
                                      'host_metrics': self.metrics,
+                                     'storage_policy': settings(POLICY_FILE),
                                      'ci_policy': {'workers': worker_count(POLICY_FILE),
                                                    'max_workers': os.cpu_count() or 1,
                                                    'manageable': self.args.manage}}
