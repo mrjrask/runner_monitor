@@ -14,7 +14,6 @@ import shutil
 import socket
 import subprocess
 import threading
-import tempfile
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
 from ci_guard import worker_count
+from storage_manager import Storage, DEFAULTS, save_policy
 
 CONFIG_DIR = Path.home() / '.config/runner-monitor'
 STATE_DIR = Path.home() / '.local/state/runner-monitor'
@@ -409,18 +409,7 @@ def save_workers(value, path=None, cores=None):
     cores = max(1, cores or os.cpu_count() or 1)
     if type(value) is not int or not 1 <= value <= cores:
         raise ValueError(f'Workers must be an integer between 1 and {cores}')
-    path = path or POLICY_FILE
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Atomic replace prevents a waiting job from reading a partial setting.
-    fd, tmp = tempfile.mkstemp(prefix='.ci-policy-', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'w') as handle:
-            json.dump({'workers': value}, handle)
-            handle.write('\n')
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    save_policy(path or POLICY_FILE, {'workers': value})
     return value
 
 
@@ -437,6 +426,7 @@ class Monitor:
         self.control_lock = threading.Lock()
         self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
+        self.storage = Storage(args.state / 'storage.sqlite3', POLICY_FILE, self.storage_idle)
 
     def local_loop(self):
         while not self.stop.is_set():
@@ -467,6 +457,64 @@ class Monitor:
                 with self.lock:
                     self.snapshot = {**self.snapshot, 'message': 'Collection error: ' + type(exc).__name__}
             self.stop.wait(self.args.interval)
+
+    def storage_idle(self, runner):
+        # A fresh local process check and GitHub idle state are required for a
+        # listening service. Stopped services need no network connectivity.
+        if not runner.get('local') or not runner.get('manageable'):
+            return False
+        root = Path(runner['path'])
+        info = discover(self.args.root).get(root)
+        if not info:
+            return False
+        rows = process_table()
+        if rows is None:
+            return False
+        listener, worker, *_ = runner_processes(root, info, rows)
+        if worker:
+            return False
+        if not listener:
+            return True
+        if not self.gh or not str(runner.get('runner_id')).isdigit():
+            return False
+        project = runner.get('project', '')
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', project):
+            return False
+        data, error = github_api(self.gh, f"repos/{project}/actions/runners/{runner['runner_id']}")
+        if error or not isinstance(data, dict) or data.get('status') != 'online' or data.get('busy') is not False:
+            return False
+        rows = process_table()
+        return rows is not None and not runner_processes(root, info, rows)[1]
+
+    def storage_loop(self):
+        last = 0
+        while not self.stop.is_set():
+            try:
+                with self.lock:
+                    runners = [{**r, **self.api.get(r['id'], {})} for r in self.local]
+                if runners and (time.monotonic() - last >= 300 or self.storage.pending):
+                    self.storage.tick(runners, self.args.manage)
+                    last = time.monotonic()
+            except Exception as exc:
+                with self.storage.lock:
+                    self.storage.snapshot = {**self.storage.snapshot,
+                                             'message': 'Storage maintenance error: ' + type(exc).__name__}
+                last = time.monotonic()
+            self.stop.wait(5)
+
+    def storage_action(self, data):
+        if not self.args.manage:
+            raise ValueError('Storage management is disabled; enable --manage')
+        if data.get('action') == 'cleanup':
+            self.storage.request()
+            return {'message': 'Idle cleanup queued; results appear in Storage'}
+        if data.get('action') == 'settings':
+            updates = data.get('settings')
+            if not isinstance(updates, dict) or set(updates) != set(DEFAULTS):
+                raise ValueError('Provide all supported storage settings')
+            save_policy(POLICY_FILE, updates)
+            return {'message': 'Storage settings saved; future builds use the new minimum'}
+        raise ValueError('Unknown storage action')
 
     def remote_loop(self, alias):
         while not self.stop.is_set():
@@ -707,6 +755,8 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
             elif path.path == '/api/status':
                 self.respond(monitor.snapshot)
+            elif path.path == '/api/storage':
+                self.respond(monitor.storage.get())
             elif path.path == '/api/history':
                 hours = 168 if parse_qs(path.query).get('hours') == ['168'] else 24
                 self.respond(monitor.history.report(hours))
@@ -714,7 +764,7 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy'):
+            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy', '/api/storage'):
                 self.send_error(403)
                 return
             origin = self.headers.get('Origin')
@@ -729,7 +779,9 @@ def make_handler(monitor, port, token, metrics_only=False):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('Invalid body')
-                if self.path == '/api/ci-policy':
+                if self.path == '/api/storage':
+                    self.respond(monitor.storage_action(data))
+                elif self.path == '/api/ci-policy':
                     workers = monitor.set_workers(data.get('workers'))
                     self.respond({'workers': workers, 'message': 'Applies to the next guarded build'})
                 else:
@@ -762,6 +814,7 @@ def main():
                                           make_handler(monitor, args.summary_port, token, True))
             servers.append(metrics)
         threading.Thread(target=monitor.local_loop, daemon=True).start()
+        threading.Thread(target=monitor.storage_loop, daemon=True).start()
         for alias in args.remote:
             threading.Thread(target=monitor.remote_loop, args=(alias,), daemon=True).start()
         if monitor.gh:
