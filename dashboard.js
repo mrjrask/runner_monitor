@@ -5,6 +5,7 @@
     const tabs = document.getElementById('extension-tabs');
     const style = document.createElement('style');
     style.textContent = '.extension{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:12px}.extension h2{margin-bottom:8px}.controls{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}.controls button:disabled{opacity:.45;cursor:not-allowed}.plot{margin-top:8px}.plot svg{width:100%;height:92px;display:block;background:var(--bg);border-radius:6px}.plot small{display:block;margin:4px 0}.range{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.selected{border-color:var(--blue)}.data-table{width:100%;border-collapse:collapse;table-layout:auto}.data-table td,.data-table th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.data-table th{font-size:11px;color:var(--muted);position:sticky;top:0;background:var(--panel)}.table-wrap{overflow:auto}.extension .table-wrap{max-height:320px}.alerts{max-height:220px;overflow:auto}.queue-list{max-height:280px;overflow:auto}.notice{margin:6px 0;color:var(--yellow)}.history-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.extension p{margin:6px 0}.plot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px}.plot-grid .plot{min-width:0}';
+    style.textContent += '.guard-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.guard-header[data-paused=true]{border-color:var(--yellow)}.guard-header[data-paused=true] .guard-state{color:var(--yellow)}.guard-header[data-paused=false] .guard-state{color:var(--green)}.guard-header .guard-detail{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}.guard-header .guard-feedback{flex-basis:100%;margin:0}.guard-header button{white-space:nowrap}';
     document.head.append(style);
     const el = (tag, text, cls) => {
         const x = document.createElement(tag);
@@ -210,6 +211,18 @@
     }
     const hosts = section('Remote hosts');
     const hostList = append(hosts, 'div');
+    // Always visible, independent of the selected lower dashboard tab.
+    const guardHeader = el('section', undefined, 'guard-header');
+    guardHeader.id = 'guard-header';
+    guardHeader.setAttribute('aria-label','Guarded builds');
+    document.querySelector('main > header').after(guardHeader);
+    const guardState = append(guardHeader,'strong','Guarded builds: checking…','guard-state');
+    guardState.setAttribute('role','status');
+    const guardDetail = append(guardHeader,'span','Waiting for monitor status.','guard-detail subtle');
+    const guardToggle = append(guardHeader,'button','Pause guarded builds');
+    guardToggle.id = 'guard-toggle'; guardToggle.type = 'button'; guardToggle.disabled = true;
+    const guardFeedback = append(guardHeader,'p','','guard-feedback notice');
+    guardFeedback.setAttribute('role','status');
     const queue = section('Repository queue');
     const queueControls = append(queue,'div',undefined,'controls');
     const clearAll = append(queueControls,'button','Clear All Queues');
@@ -227,7 +240,7 @@
             action==='cancel_queued'?'Cancel queued workflow '+label+' in '+project+'?':
             action==='pause'?'Pause future guarded builds on this Mac? Running builds continue. GitHub job timeout clocks continue to run.':null;
         if(prompt&&!confirm(prompt))return;
-        queueBusy=true;renderQueue(latest);
+        queueBusy=true;guardFeedback.textContent='';renderQueue(latest);
         try{
             const response=await fetch('/api/queue',{method:'POST',headers:{'Content-Type':'application/json',
                 'X-Runner-Control':document.querySelector('meta[name=control-token]').content},
@@ -235,12 +248,16 @@
             const result=await response.json();
             if(!response.ok)throw Error(result.message||'Request failed');
             queueNotice.textContent=result.message;
-            if(action==='pause'||action==='resume')latest.queue_policy.paused=action==='pause';
-        }catch(e){queueNotice.textContent='Queue operation failed: '+e.message}
+            if(action==='pause'||action==='resume') {
+                 latest.queue_policy.paused=typeof result.paused==='boolean'?result.paused:action==='pause';
+                 guardFeedback.textContent=result.message;
+             }
+        }catch(e){queueNotice.textContent='Queue operation failed: '+e.message;if(action==='pause'||action==='resume')guardFeedback.textContent=queueNotice.textContent}
         finally{queueBusy=false;renderQueue(latest)}
     }
     clearAll.onclick=()=>queueAction('clear_all');
     pauseQueue.onclick=()=>queueAction(latest.queue_policy?.paused?'resume':'pause');
+    guardToggle.onclick=()=>queueAction(latest.queue_policy?.paused?'resume':'pause');
     const historical = section('Historical workload');
     const range = append(historical, 'div', undefined, 'range');
     const day = append(range, 'button', '24 hours', 'selected');
@@ -457,6 +474,12 @@
         clearAll.disabled=!can||busy;
         pauseQueue.disabled=!can||queueBusy;
         pauseQueue.textContent=policy.paused?'Resume Guarded Builds':'Pause Guarded Builds';
+        const known=typeof policy.paused==='boolean';
+        guardHeader.dataset.paused=known?String(policy.paused):'unknown';
+        guardState.textContent=known?(policy.paused?'Guarded builds paused':'Guarded builds enabled'):'Guarded builds: status unavailable';
+        guardDetail.textContent=(known?(policy.paused?'Running builds continue; new guarded builds wait. GitHub timeouts continue.':'New guarded builds may start when the shared slot is free.'):'Waiting for queue status.')+(!can?' · Read only — use localhost with management and GitHub enabled.':'');
+        guardToggle.textContent=policy.paused?'Resume guarded builds':'Pause guarded builds';
+        guardToggle.disabled=!known||!can||queueBusy;
         if(operation.running)queueNotice.textContent=(operation.message||'Processing…')+' · '+(operation.requested||0)+' requested · '+(operation.skipped||0)+' skipped · '+(operation.failed||0)+' failed';
         else if(operation.message&&!queueBusy)queueNotice.textContent=operation.message;
         queueList.replaceChildren();

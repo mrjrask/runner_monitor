@@ -28,10 +28,18 @@ const {chromium} = require('playwright');
             host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
                 memory_free_percent:48,temperature_c:null,thermal_speed_limit_percent:null,
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
-            ci_policy:{workers:4,max_workers:15,manageable:true}};
+            ci_policy:{workers:4,max_workers:15,manageable:true},queue_policy:{paused:false,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
             stats:[],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
-        let saved=null,historyHours=null,controlRequest=null;
+        let saved=null,historyHours=null,controlRequest=null,queueRequests=[];
+        await page.route('**/api/queue',route=>{
+            assert.equal(route.request().method(),'POST');
+            assert.ok(route.request().headers()['x-runner-control']);
+            const action=route.request().postDataJSON().action;
+            queueRequests.push(action);
+            snapshot.queue_policy.paused=action==='pause';
+            return route.fulfill({json:{paused:snapshot.queue_policy.paused,message:action==='pause'?'Guarded builds paused; running builds continue':'Guarded builds resumed'}});
+        });
         await page.route('**/api/control',route=>{controlRequest=route.request().postDataJSON();return route.fulfill({json:{message:'Request completed'}})});
         await page.route('**/api/storage',route=>route.fulfill({json:{runners:[],history:[],events:[],recovered_bytes:0,free_bytes:30*1073741824,policy:{auto_cleanup:true,idle_minutes:10,low_free_gib:25,min_free_gib:10,log_retention_days:14}}}));
         await page.route('**/api/status',route=>route.fulfill({json:snapshot}));
@@ -97,6 +105,26 @@ const {chromium} = require('playwright');
         await page.getByText('Applies to the next guarded build').waitFor();
         assert.equal(saved,6);
         assert.equal(await workers.inputValue(),'6');
+        const guard=page.locator('#guard-header');
+        const toggle=page.locator('#guard-toggle');
+        assert.equal(await guard.getAttribute('data-paused'),'false');
+        page.once('dialog',dialog=>dialog.dismiss());
+        await toggle.click();
+        assert.deepEqual(queueRequests,[]);
+        page.once('dialog',dialog=>dialog.accept());
+        await toggle.click();
+        await page.waitForFunction(()=>document.querySelector('#guard-header').dataset.paused==='true');
+        assert.match(await guard.innerText(),/Running builds continue/);
+        assert.equal(await toggle.innerText(),'Resume guarded builds');
+        await page.getByRole('button',{name:/^Queue/}).click();
+        await page.getByRole('button',{name:'Resume Guarded Builds',exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector('#guard-header').dataset.paused==='false');
+        assert.deepEqual(queueRequests,['pause','resume']);
+        // External marker change and read-only mode are reflected by polling.
+        snapshot.queue_policy={paused:true,manageable:false};
+        await page.waitForFunction(()=>document.querySelector('#guard-header').dataset.paused==='true' && document.querySelector('#guard-toggle').disabled);
+        assert.match(await guard.innerText(),/Read only/);
+        assert.equal(await page.getByRole('button',{name:'Resume Guarded Builds',exact:true}).isDisabled(),true);
         await page.setViewportSize({width:390,height:844});
         const fits=await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2);
         assert.ok(fits,'narrow screens should scroll the table, not the entire page');
