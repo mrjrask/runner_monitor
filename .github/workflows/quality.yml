@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   syntax:
+    name: 'Runner Monitor — Syntax & Configuration Checks'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -38,7 +39,7 @@ jobs:
         run: python -m json.tool examples/config.example.json >/dev/null
 
   tests:
-    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    name: 'Runner Monitor — Unit & Integration Tests (${{ matrix.os }}, Python ${{ matrix.python }})'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -61,7 +62,7 @@ jobs:
           python -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1]))["runners"], list)' "${{ runner.temp }}/monitor-snapshot.json"
 
   dashboard-browser:
-    name: Compact dashboard browser smoke test
+    name: 'Runner Monitor — Dashboard Browser Tests'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
