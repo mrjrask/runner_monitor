@@ -6,5 +6,6 @@
   "notify": false,
   "port": 8768,
   "summary_port": 8769,
-  "interval": 3
+  "interval": 3,
+  "lan": false
 }
