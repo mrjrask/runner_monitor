@@ -203,3 +203,17 @@ The storage policy is shared with guarded workflows in `~/.config/runner-monitor
 
 Every manageable local project has Start and Stop buttons. Start All / Stop All operate on every manageable local user LaunchAgent, regardless of table filters; active jobs and unverified running states are skipped. Stop disables the service across login and unloads it, while Start re-enables and loads it. The monitor itself remains running. GitHub runner registration and credentials are preserved. Stop and restart recheck GitHub and local process activity immediately before the operation; GitHub could still assign a job between the last check and launchctl, so avoid stopping while new jobs are being dispatched. Remote/system services are not managed.
 
+
+
+## View the dashboard on your local network
+
+By default the service remains bound to localhost. Enable optional read-only LAN viewing:
+
+```bash
+bash install.sh --lan
+```
+
+From another device on your trusted private IPv4 network, open `http://<Mac-LAN-IP>:8768/` or the Mac's Bonjour hostname (for example, `http://emm5pro.local:8768/`). Allow incoming connections in the macOS firewall if needed. The listener accepts private IPv4 clients and only expected destination-IP/hostname Host headers. Runner and storage management, bulk controls and CPU-worker changes remain restricted to the existing localhost interface and control token. The separate summary port stays on loopback.
+
+LAN viewing is unencrypted and unauthenticated; private repository names, job history and resource information are visible to permitted network clients. Use only on trusted networks. Do not forward this port on your router or expose it via a public reverse proxy. Private VPN networks may also be reachable. Disable LAN viewing with `bash install.sh --no-lan`.
+
