@@ -74,6 +74,8 @@ def install(args, home):
                 raise ValueError("No configured runner at " + str(root))
             projects[str(root)] = project
         settings["projects"] = projects
+    if getattr(args, "lan", None) is not None:
+        settings["lan"] = args.lan
     if args.port is not None:
         settings["port"] = args.port
     if args.summary_port is not None:
@@ -151,6 +153,8 @@ def main():
     add.add_argument("--remote", action="append", default=[])
     add.add_argument("--root", action="append", default=[])
     add.add_argument("--project", action="append", default=[], help="Dedicated runner path=owner/repository; repeatable")
+    add.add_argument("--lan", action=argparse.BooleanOptionalAction, default=None,
+                     help="Enable read-only dashboard access from private IPv4 networks")
     add.add_argument("--port", type=int)
     add.add_argument("--summary-port", type=int)
     remove = sub.add_parser("uninstall")
