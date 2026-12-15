@@ -78,6 +78,46 @@ class InfrastructureTests(unittest.TestCase):
                 run.assert_not_called()
             self.assertTrue((outside / "keep").exists())
 
+    def test_cache_settings_are_read_from_policy(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "policy.json"
+            self.assertEqual(ci_guard.cache_settings(path), (True, 25, 20))
+            path.write_text(json.dumps({"keep_build_caches": False, "low_free_gib": 40, "max_cache_gib": 8}))
+            self.assertEqual(ci_guard.cache_settings(path), (False, 40, 8))
+            path.write_text(json.dumps({"keep_build_caches": "no", "low_free_gib": 5, "max_cache_gib": 0}))
+            self.assertEqual(ci_guard.cache_settings(path), (True, 25, 20))
+
+    def test_caches_are_kept_while_space_and_size_allow(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            policy = root / "policy.json"
+            roomy = Mock(free=200 * ci_guard.GIB)
+            with patch.object(ci_guard.shutil, "disk_usage", return_value=roomy), \
+                    patch.object(ci_guard, "allocated_cache_bytes", return_value=2 * ci_guard.GIB):
+                self.assertIsNone(ci_guard.cleanup_reason(root, 10, policy))
+            with patch.object(ci_guard.shutil, "disk_usage", return_value=Mock(free=20 * ci_guard.GIB)), \
+                    patch.object(ci_guard, "allocated_cache_bytes", return_value=0):
+                self.assertIn("below 25 GiB", ci_guard.cleanup_reason(root, 10, policy))
+            with patch.object(ci_guard.shutil, "disk_usage", return_value=roomy), \
+                    patch.object(ci_guard, "allocated_cache_bytes", return_value=30 * ci_guard.GIB):
+                self.assertIn("above 20 GiB", ci_guard.cleanup_reason(root, 10, policy))
+            with patch.object(ci_guard.shutil, "disk_usage", return_value=roomy), \
+                    patch.object(ci_guard, "allocated_cache_bytes", return_value=None):
+                self.assertIsNotNone(ci_guard.cleanup_reason(root, 10, policy))
+            policy.write_text(json.dumps({"keep_build_caches": False}))
+            self.assertEqual(ci_guard.cleanup_reason(root, 10, policy), "keep_build_caches is off")
+
+    def test_run_locked_cleans_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            for reason, calls in ((None, 0), ("low disk", 2)):
+                with patch.object(ci_guard, "cleanup_reason", return_value=reason), \
+                        patch.object(ci_guard, "measured_clean", return_value=True) as cleaned, \
+                        patch.object(ci_guard, "require_space"), \
+                        patch.object(ci_guard, "worker_count", return_value=1):
+                    self.assertEqual(ci_guard.run_locked(root, ["python3", "-c", "pass"], 10, 1, lock_dir=root), 0)
+                    self.assertEqual(cleaned.call_count, calls)
+
     def test_disk_metrics_deduplicate_volumes(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

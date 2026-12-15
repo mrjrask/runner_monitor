@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serialize cooperative CI workloads on one user account and clean only CI caches."""
+"""Serialize cooperative CI workloads on one user account and bound CI cache storage."""
 from __future__ import annotations
 
 import argparse
@@ -123,10 +123,14 @@ def measured_clean(root, lock_dir):
     return complete
 
 
-def require_space(root, minimum):
+def build_volumes(root):
     # Simulator and temporary data can remain on the internal volume even when
     # the checkout is external. Check all relevant volumes.
-    for path in dict.fromkeys((root, Path.home(), Path(os.environ.get("RUNNER_TEMP", str(root))))):
+    return list(dict.fromkeys((root, Path.home(), Path(os.environ.get("RUNNER_TEMP", str(root))))))
+
+
+def require_space(root, minimum):
+    for path in build_volumes(root):
         free = shutil.disk_usage(path).free / GIB
         print(f"CI free space: {path}: {free:.1f} GiB", flush=True)
         if free < minimum:
@@ -153,6 +157,58 @@ def configured_minimum(path=None):
     except (OSError, ValueError, AttributeError):
         pass
     return 10
+
+
+def cache_settings(path=None):
+    """Read cache retention from the shared policy file.
+
+    keep_build_caches (default true) keeps this checkout's build caches between
+    runs so Xcode and SwiftPM can build incrementally. Caches are still removed
+    when any build volume drops below low_free_gib (default 25, the Runner
+    Monitor warning threshold) or when they grow past max_cache_gib (default 20).
+    """
+    keep, low, cap = True, 25, 20
+    try:
+        data = json.loads((path or Path.home() / ".config/runner-monitor/ci-policy.json").read_text())
+        if type(data.get("keep_build_caches")) is bool:
+            keep = data["keep_build_caches"]
+        if type(data.get("low_free_gib")) is int and 10 <= data["low_free_gib"] <= 10000:
+            low = data["low_free_gib"]
+        if type(data.get("max_cache_gib")) is int and 1 <= data["max_cache_gib"] <= 10000:
+            cap = data["max_cache_gib"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return keep, low, cap
+
+
+def cleanup_reason(root, minimum, path=None):
+    """Return why this checkout's caches must be removed now, or None to keep them."""
+    keep, low, cap = cache_settings(path)
+    if not keep:
+        return "keep_build_caches is off"
+    threshold = max(low, minimum)
+    for volume in build_volumes(root):
+        try:
+            free = shutil.disk_usage(volume).free / GIB
+        except OSError:
+            return f"could not measure free space on {volume}"
+        if free < threshold:
+            return f"{volume} has {free:.1f} GiB free, below {threshold} GiB"
+    size = allocated_cache_bytes(root)
+    if size is None:
+        return "could not measure build cache size"
+    if size > cap * GIB:
+        return f"build caches use {size / GIB:.1f} GiB, above {cap} GiB"
+    print(f"Keeping build caches ({size / GIB:.3f} GiB) for an incremental build", flush=True)
+    return None
+
+
+def maybe_clean(root, lock_dir, minimum):
+    reason = cleanup_reason(root, minimum)
+    if reason is None:
+        return True
+    print(f"CI cache cleanup needed: {reason}", flush=True)
+    return measured_clean(root, lock_dir)
 
 
 class Progress:
@@ -269,9 +325,10 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, interrupted)
             progress.update("Preparing build and checking storage")
+            minimum = max(minimum, configured_minimum())
             if cleanup:
-                measured_clean(root, lock_dir)
-            require_space(root, max(minimum, configured_minimum()))
+                maybe_clean(root, lock_dir, minimum)
+            require_space(root, minimum)
             # Child inherits the lock so abrupt termination of this wrapper
             # alone cannot permit a competing build while the child runs.
             workers = worker_count()
@@ -305,13 +362,13 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                     child.wait()
             try:
                 if cleanup:
-                    progress.update("Cleaning build caches")
-                    measured_clean(root, lock_dir)
+                    progress.update("Checking build caches")
+                    maybe_clean(root, lock_dir, minimum)
                     try:
-                        print(f"CI free space after cleanup: {shutil.disk_usage(root).free / GIB:.1f} GiB",
+                        print(f"CI free space after build: {shutil.disk_usage(root).free / GIB:.1f} GiB",
                               flush=True)
                     except OSError:
-                        print("::warning::Could not measure post-cleanup disk space", flush=True)
+                        print("::warning::Could not measure post-build disk space", flush=True)
             finally:
                 progress.close()
                 for sig, handler in previous.items():
@@ -323,7 +380,9 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--min-free-gib", type=int, default=10)
-    parser.add_argument("--wait-seconds", type=int, default=1800)
+    # 90 minutes: seven repositories share one build slot, and every job has a
+    # 120 minute timeout that also covers its own build.
+    parser.add_argument("--wait-seconds", type=int, default=5400)
     parser.add_argument("--no-clean", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
