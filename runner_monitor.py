@@ -205,11 +205,11 @@ def events(root, info):
     return active, history[-30:][::-1]
 
 
-def github_api(gh, endpoint):
+def github_api(gh, endpoint, method=None):
     """Return parsed data and a safe diagnosis; never expose raw stderr or tokens."""
     env = {**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1'}
     try:
-        proc = subprocess.run([gh, 'api', '--hostname', 'github.com', endpoint],
+        proc = subprocess.run([gh, 'api', '--hostname', 'github.com', *(['--method', method] if method else []), endpoint],
                               capture_output=True, text=True, timeout=12, env=env,
                               stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
@@ -238,10 +238,76 @@ def github_api(gh, endpoint):
         else:
             reason = 'GitHub CLI request failed; run gh auth status and gh api in Terminal'
         return None, reason
+    if method == 'POST' and not proc.stdout.strip():
+        return {}, None
     try:
         return json.loads(proc.stdout), None
     except ValueError:
         return None, 'GitHub CLI returned invalid JSON'
+
+
+QUEUE_STATUSES = ('queued', 'pending', 'requested')
+RUN_FIELDS = ('id', 'name', 'display_title', 'created_at', 'html_url', 'status', 'head_branch')
+
+
+def workflow_queue(get, project):
+    """Read all relevant pending states, plus active runs for explicit cancellation."""
+    out = {'queued': 0, 'queue_runs': [], 'active_runs': []}
+    errors = []
+    for status in (*QUEUE_STATUSES, 'in_progress'):
+        page, error = get(f'repos/{project}/actions/runs?status={status}&per_page=30')
+        if not isinstance(page, dict) or type(page.get('total_count')) is not int:
+            errors.append(error or 'Unexpected workflow API response')
+            if status != 'in_progress':
+                out['queued'] = None
+            continue
+        key = 'active_runs' if status == 'in_progress' else 'queue_runs'
+        if status != 'in_progress' and out['queued'] is not None:
+            out['queued'] += page['total_count']
+        # Some runs transition between status queries. Dedupe displayed IDs.
+        for run in page.get('workflow_runs', []):
+            if isinstance(run, dict) and type(run.get('id')) is int and run['id'] > 0:
+                if not any(item['id'] == run['id'] for item in out[key]):
+                    out[key].append({k: run.get(k) for k in RUN_FIELDS} | {'status': run.get('status') or status})
+    if errors:
+        out['queue_error'] = '; '.join(dict.fromkeys(errors))
+    return out
+
+
+def cancellation_candidates(get, project):
+    """Snapshot IDs before cancellation so newly arriving runs are not swept up."""
+    ids = set()
+    for status in QUEUE_STATUSES:
+        for page in range(1, 11):
+            data, error = get(f'repos/{project}/actions/runs?status={status}&per_page=100&page={page}')
+            if error or not isinstance(data, dict) or not isinstance(data.get('workflow_runs'), list):
+                raise ValueError(error or 'Queue enumeration failed')
+            runs = data['workflow_runs']
+            ids.update(r['id'] for r in runs if isinstance(r, dict) and type(r.get('id')) is int and r['id'] > 0)
+            if len(runs) < 100:
+                break
+        else:
+            # GitHub's filtered list is limited to 1,000 results.
+            raise ValueError('Queue exceeds safe enumeration limit; use GitHub directly')
+    return sorted(ids)
+
+
+def cancel_workflow(api, project, run_id, active=False):
+    if type(run_id) is not int or run_id <= 0:
+        raise ValueError('Invalid workflow run ID')
+    endpoint = f'repos/{project}/actions/runs/{run_id}'
+    data, error = api(endpoint)
+    if error or not isinstance(data, dict):
+        return 'failed', error or 'Could not verify workflow state'
+    allowed = ('in_progress',) if active else QUEUE_STATUSES
+    if data.get('status') not in allowed:
+        return 'skipped', 'Run changed status; not cancelled'
+    _, error = api(endpoint + '/cancel', 'POST')
+    return ('failed', error) if error else ('requested', 'Cancellation requested')
+
+
+def pause_path():
+    return Path.home() / '.local/share/ci-host-locks/pause-builds'
 
 
 def gh_data(config, cache, gh):
@@ -285,14 +351,8 @@ def gh_data(config, cache, gh):
     # Queue permissions differ from runner administration permissions. Fetch
     # independently, even if runner lookup fails or the local ID is missing.
     if len(scope) == 2:
-        queue, queue_error = get(f'{base}/actions/runs?status=queued&per_page=30')
-        out['queued'] = queue.get('total_count') if isinstance(queue, dict) else None
-        out['queue_runs'] = [
-            {k: run.get(k) for k in ('id', 'name', 'display_title', 'created_at', 'html_url', 'status')}
-            for run in (queue.get('workflow_runs', []) if isinstance(queue, dict) else [])
-        ]
-        if out['queued'] is None:
-            out['queue_error'] = queue_error or 'Unexpected workflow API response'
+        result = workflow_queue(get, '/'.join(scope))
+        out.update(result)
     return out
 
 
@@ -460,6 +520,9 @@ class Monitor:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.control_lock = threading.Lock()
+        self.queue_lock = threading.Lock()
+        self.queue_operation = {'running': False, 'message': ''}
+        self.api_wake = threading.Event()
         self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
         self.storage = Storage(args.state / 'storage.sqlite3', POLICY_FILE, self.storage_idle, self.control_lock)
@@ -483,6 +546,9 @@ class Monitor:
                                      'github_enabled': bool(self.gh), 'github_requested': self.args.github,
                                      'host_metrics': self.metrics,
                                      'storage_policy': settings(POLICY_FILE),
+                                     'queue_policy': {'paused': pause_path().is_file(),
+                                                      'manageable': bool(self.args.manage and self.gh),
+                                                      'operation': dict(self.queue_operation)},
                                      'ci_policy': {'workers': worker_count(POLICY_FILE),
                                                    'max_workers': os.cpu_count() or 1,
                                                    'manageable': self.args.manage}}
@@ -582,7 +648,85 @@ class Monitor:
                                     'github_updated': time.time()}
             with self.lock:
                 self.api = new
-            self.stop.wait(60)
+            self.api_wake.wait(60)
+            self.api_wake.clear()
+
+    def queue_projects(self):
+        # Only repository-scoped, locally registered projects may be mutated.
+        with self.lock:
+            return {r['project'] for r in self.local if r.get('local') and r.get('repository_scoped')
+                    and isinstance(r.get('project'), str)
+                    and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r['project'])
+                    and r['project'].split('/')[0] not in ('.', '..')
+                    and r['project'].split('/')[1] not in ('.', '..')}
+
+    def queue_action(self, data):
+        if not self.args.manage or not self.gh:
+            raise ValueError('Enable management and GitHub integration first')
+        action = data.get('action')
+        if action not in ('clear_all', 'clear_project', 'cancel_queued', 'cancel_active', 'pause', 'resume'):
+            raise ValueError('Unknown queue operation')
+        if action in ('pause', 'resume'):
+            path = pause_path()
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if action == 'pause':
+                path.touch(mode=0o600, exist_ok=True)
+            else:
+                path.unlink(missing_ok=True)
+            return {'message': 'Guarded builds paused; running builds continue' if action == 'pause'
+                    else 'Guarded builds resumed'}
+        projects = self.queue_projects()
+        project = data.get('project')
+        if action != 'clear_all' and (not isinstance(project, str) or project not in projects):
+            raise ValueError('Project is not a locally registered repository')
+        if action == 'clear_all' and not projects:
+            raise ValueError('No local repository queues found')
+        run_id = data.get('run_id')
+        if action in ('cancel_queued', 'cancel_active') and (type(run_id) is not int or run_id <= 0):
+            raise ValueError('Invalid workflow run ID')
+        if data.get('confirmed') is not True:
+            raise ValueError('Explicit cancellation confirmation required')
+        if not self.queue_lock.acquire(blocking=False):
+            raise ValueError('Another queue cancellation is running')
+        targets = sorted(projects) if action == 'clear_all' else [project]
+        self.queue_operation = {'running': True, 'message': 'Preparing cancellation…',
+                                'requested': 0, 'skipped': 0, 'failed': 0}
+        def work():
+            totals = {'requested': 0, 'skipped': 0, 'failed': 0}
+            failures = []
+            def api(endpoint, method=None):
+                return github_api(self.gh, endpoint, method) if method else github_api(self.gh, endpoint)
+            try:
+                for target in targets:
+                    if self.stop.is_set():
+                        break
+                    try:
+                        ids = cancellation_candidates(api, target) if action.startswith('clear_') else [run_id]
+                        for identifier in ids:
+                            if self.stop.is_set():
+                                break
+                            result, message = cancel_workflow(api, target, identifier, action == 'cancel_active')
+                            totals[result] += 1
+                            if result == 'failed' and len(failures) < 10:
+                                failures.append(f'{target} #{identifier}: {message}')
+                            self.queue_operation = {'running': True, **totals,
+                                                    'message': f'Processing {target}…'}
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        totals['failed'] += 1
+                        if len(failures) < 10:
+                            failures.append(f'{target}: {exc}')
+            finally:
+                self.queue_operation = {'running': False, **totals,
+                    'message': ('Cancellation requested: {requested}; skipped: {skipped}; failed: {failed}'
+                                .format(**totals)) + (' — ' + '; '.join(failures) if failures else '')}
+                self.api_wake.set()
+                self.queue_lock.release()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except Exception:
+            self.queue_lock.release()
+            raise
+        return {'message': 'Cancellation operation started; see Queue for results'}
 
     def set_workers(self, value):
         if not self.args.manage:
@@ -833,7 +977,8 @@ def read_only_snapshot(snapshot):
     # Never mutate the shared snapshot or issue a management capability to LAN clients.
     return {**snapshot, 'access_mode': 'lan',
             'runners': [{**runner, 'manageable': False} for runner in snapshot.get('runners', [])],
-            'ci_policy': {**snapshot.get('ci_policy', {}), 'manageable': False}}
+            'ci_policy': {**snapshot.get('ci_policy', {}), 'manageable': False},
+            'queue_policy': {**snapshot.get('queue_policy', {}), 'manageable': False}}
 
 
 def make_handler(monitor, port, token, metrics_only=False, lan=False):
@@ -890,7 +1035,7 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage'):
+            if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage', '/api/queue'):
                 self.send_error(403)
                 return
             origin = self.headers.get('Origin')
@@ -905,7 +1050,9 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('Invalid body')
-                if self.path == '/api/storage':
+                if self.path == '/api/queue':
+                    self.respond(monitor.queue_action(data))
+                elif self.path == '/api/storage':
                     self.respond(monitor.storage_action(data))
                 elif self.path == '/api/ci-policy':
                     workers = monitor.set_workers(data.get('workers'))

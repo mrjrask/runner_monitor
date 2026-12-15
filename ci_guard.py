@@ -235,8 +235,20 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
         progress.update("Waiting for shared build slot")
         print("Waiting for shared CI build slot...", flush=True)
         while True:
+            # Pause is cooperative: a build already holding the slot finishes.
+            # Do not consume the guard's lock-wait budget while explicitly paused.
+            if (lock_dir / "pause-builds").is_file():
+                progress.update("Queue paused")
+                before = time.monotonic()
+                time.sleep(2)
+                deadline += time.monotonic() - before
+                continue
+            progress.update("Waiting for shared build slot")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (lock_dir / "pause-builds").is_file():
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    continue
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:

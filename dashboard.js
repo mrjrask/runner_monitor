@@ -211,7 +211,36 @@
     const hosts = section('Remote hosts');
     const hostList = append(hosts, 'div');
     const queue = section('Repository queue');
+    const queueControls = append(queue,'div',undefined,'controls');
+    const clearAll = append(queueControls,'button','Clear All Queues');
+    const pauseQueue = append(queueControls,'button','Pause Guarded Builds');
+    const queueNotice = append(queue,'p','','notice');
+    queueNotice.setAttribute('role','status');
+    append(queue,'p','Cancelling a workflow affects all of its jobs. Queue pause lets the current guarded build finish and holds future guarded builds; GitHub may still assign jobs.','subtle');
     const queueList = append(queue, 'div', undefined, 'queue-list');
+    let queueBusy=false;
+    async function queueAction(action,project,runId,label) {
+        if(queueBusy||!latest.queue_policy?.manageable)return;
+        const prompt=action==='clear_all'?'Cancel queued, pending and requested workflow runs in all locally registered repositories? Running workflows will be skipped when rechecked.':
+            action==='clear_project'?'Clear pending workflow runs for '+project+'? Running workflows will be skipped when rechecked.':
+            action==='cancel_active'?'Cancel the entire ACTIVE workflow '+label+' in '+project+'? All its jobs may stop.':
+            action==='cancel_queued'?'Cancel queued workflow '+label+' in '+project+'?':
+            action==='pause'?'Pause future guarded builds on this Mac? Running builds continue. GitHub job timeout clocks continue to run.':null;
+        if(prompt&&!confirm(prompt))return;
+        queueBusy=true;renderQueue(latest);
+        try{
+            const response=await fetch('/api/queue',{method:'POST',headers:{'Content-Type':'application/json',
+                'X-Runner-Control':document.querySelector('meta[name=control-token]').content},
+                body:JSON.stringify({action,project,run_id:runId,confirmed:true})});
+            const result=await response.json();
+            if(!response.ok)throw Error(result.message||'Request failed');
+            queueNotice.textContent=result.message;
+            if(action==='pause'||action==='resume')latest.queue_policy.paused=action==='pause';
+        }catch(e){queueNotice.textContent='Queue operation failed: '+e.message}
+        finally{queueBusy=false;renderQueue(latest)}
+    }
+    clearAll.onclick=()=>queueAction('clear_all');
+    pauseQueue.onclick=()=>queueAction(latest.queue_policy?.paused?'resume':'pause');
     const historical = section('Historical workload');
     const range = append(historical, 'div', undefined, 'range');
     const day = append(range, 'button', '24 hours', 'selected');
@@ -422,6 +451,44 @@
         }
     };
 
+    function renderQueue(data) {
+        const policy=data.queue_policy||{},operation=policy.operation||{},can=!!policy.manageable;
+        const busy=queueBusy||operation.running;
+        clearAll.disabled=!can||busy;
+        pauseQueue.disabled=!can||queueBusy;
+        pauseQueue.textContent=policy.paused?'Resume Guarded Builds':'Pause Guarded Builds';
+        if(operation.running)queueNotice.textContent=(operation.message||'Processing…')+' · '+(operation.requested||0)+' requested · '+(operation.skipped||0)+' skipped · '+(operation.failed||0)+' failed';
+        else if(operation.message&&!queueBusy)queueNotice.textContent=operation.message;
+        queueList.replaceChildren();
+        const scopes = new Map();
+        for(const r of data.runners||[]) {
+            if(r.queued!==undefined&&(!scopes.has(r.scope)||(r.github_updated||0)>(scopes.get(r.scope).github_updated||0)))scopes.set(r.scope,r);
+        }
+        const localProjects=new Set((data.runners||[]).filter(r=>r.local&&r.repository_scoped).map(r=>r.project));
+        if(!scopes.size)append(queueList,'p','Enable GitHub integration and authenticate gh to see repository queues.','muted');
+        for(const [scope,r] of scopes){
+            const header=append(queueList,'div',undefined,'line');
+            append(header,'h3',(r.project||scope)+' · '+(r.queued==null?'Queue unavailable':r.queued+' pending'));
+            const eligible=can&&localProjects.has(r.project);
+            if(eligible){const button=append(header,'button','Clear Project Queue');button.disabled=busy;button.onclick=()=>queueAction('clear_project',r.project)}
+            if(r.queue_error)append(queueList,'p',r.queue_error,'warning');
+            for(const [runs,active] of [[r.active_runs||[],true],[r.queue_runs||[],false]]){
+                for(const j of runs){
+                    const row=append(queueList,'div',undefined,'line');row.style.cssText='padding:4px 0;border-bottom:1px solid var(--line)';
+                    const info=append(row,'div');
+                    const name=j.display_title||j.name||'Workflow';
+                    const label=name+' · #'+j.id+' · '+(j.status||'unknown')+' · '+dur((Date.now()-Date.parse(j.created_at))/1000);
+                    let url;try{url=new URL(j.html_url)}catch(_){url=null}
+                    if(url&&url.protocol==='https:'&&url.hostname==='github.com'){const link=append(info,'a',label);link.href=url.href;link.target='_blank';link.rel='noopener noreferrer'}else append(info,'span',label);
+                    if(j.head_branch)append(info,'small',' · '+j.head_branch);
+                    if(eligible&&Number.isSafeInteger(j.id)){const button=append(row,'button',active?'Cancel Active Run':'Cancel Queued Run');button.disabled=busy;button.onclick=()=>queueAction(active?'cancel_active':'cancel_queued',r.project,j.id,name)}
+                }
+            }
+        }
+        append(queueList,'p','Repository-wide workflows, not runner assignments. Lists show up to 30 per status per repository. Bulk cancellation rechecks actual status before each request; a small race remains.','muted');
+        viewButtons.get('queue').textContent=(policy.paused?'Queue · Paused':'Queue')+(scopes.size&&[...scopes.values()].every(r=>Number.isFinite(r.queued))?' ('+[...scopes.values()].reduce((n,r)=>n+r.queued,0)+')':'');
+    }
+
     window.runnerExtras = data => {
         latest = data;
         renderHardware(data);
@@ -433,27 +500,8 @@
             append(line, 'strong', h.alias);
             append(line, 'span', h.status + ' · ' + fmtTime(h.updated), h.status === 'Reachable' ? 'Listening' : 'Offline');
         }
-        queueList.replaceChildren();
-        const scopes = new Map();
-        for (const r of data.runners || []) {
-            if (r.queued !== undefined && (!scopes.has(r.scope) || (r.github_updated || 0) > (scopes.get(r.scope).github_updated || 0))) scopes.set(r.scope, r);
-        }
-        if (!scopes.size) append(queueList, 'p', 'Enable GitHub integration and authenticate gh to see repository queue information.', 'muted');
-        for (const [scope, r] of scopes) {
-            append(queueList, 'h3', scope + ' · ' + (r.queued == null ? 'Unavailable' : r.queued + ' queued workflow runs'));
-            for (const j of r.queue_runs || []) {
-                const p = append(queueList, 'p');
-                let label = (j.name || j.display_title || 'Workflow') + ' · queued for ' + dur((Date.now() - Date.parse(j.created_at)) / 1000);
-                let url;
-                try { url = new URL(j.html_url); } catch (_) { url = null; }
-                if (url && url.protocol === 'https:' && url.hostname === 'github.com') {
-                    const a = append(p, 'a', label); a.href = url.href; a.target = '_blank'; a.rel = 'noopener noreferrer';
-                } else append(p, 'span', label);
-            }
-        }
-        append(queueList, 'p', 'Repository-wide workflow queues (up to 30 listed per repository), not job assignments to a specific runner. Wait age uses run creation time.', 'muted');
+        renderQueue(data);
         viewButtons.get('hosts').textContent='Remote hosts'+((data.hosts||[]).length?' ('+data.hosts.length+')':'');
-        viewButtons.get('queue').textContent='Queue'+(scopes.size&&[...scopes.values()].every(r=>Number.isFinite(r.queued))?' ('+[...scopes.values()].reduce((n,r)=>n+r.queued,0)+')':'');
         refreshHistory();
     };
 })();
