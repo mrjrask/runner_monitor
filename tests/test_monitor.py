@@ -106,7 +106,7 @@ class RunnerTests(unittest.TestCase):
         def fake(gh, endpoint):
             if "/runners/" in endpoint:
                 return {"status": "online", "busy": False}, None
-            return {"total_count": 2, "workflow_runs": [{"id": 1, "name": "Quality"}]}, None
+            return ({"total_count": 2, "workflow_runs": [{"id": 1, "name": "Quality"}]} if "status=queued&" in endpoint else {"total_count": 0, "workflow_runs": []}), None
         with patch.object(rm, "github_api", fake):
             out = rm.gh_data({"gitHubUrl": "https://github.com/a/b", "agentId": 1}, {}, "/usr/bin/gh")
         self.assertEqual(out["github"], "Idle")
@@ -332,7 +332,7 @@ class HTTPTests(unittest.TestCase):
             self.assertFalse(data["runners"][0]["manageable"])
             self.assertFalse(data["ci_policy"]["manageable"])
             headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token"}
-            for path in ("/api/control", "/api/ci-policy", "/api/storage"):
+            for path in ("/api/control", "/api/ci-policy", "/api/storage", "/api/queue"):
                 self.assertEqual(self.request(port, "POST", path, headers, "{}")[0], 403)
         self.assertTrue(self.monitor.snapshot["runners"][0]["manageable"])
 
@@ -359,6 +359,15 @@ class HTTPTests(unittest.TestCase):
                    "Content-Type": "application/json"}
         self.assertEqual(self.request(port, "POST", "/api/storage", headers, '{"action":"cleanup"}')[0], 200)
         self.monitor.storage_action.assert_called_once_with({"action": "cleanup"})
+
+    def test_queue_management_requires_csrf(self):
+        port = self.server()
+        self.monitor.queue_action.return_value = {"message": "Started"}
+        self.assertEqual(self.request(port, "POST", "/api/queue", body="{}")[0], 403)
+        headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token",
+                   "Content-Type": "application/json"}
+        self.assertEqual(self.request(port, "POST", "/api/queue", headers, '{"action":"clear_all","confirmed":true}')[0], 200)
+        self.monitor.queue_action.assert_called_once_with({"action": "clear_all", "confirmed": True})
 
     def test_metrics_port_only_serves_summary(self):
         port = self.server(True)
