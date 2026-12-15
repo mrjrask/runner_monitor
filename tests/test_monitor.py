@@ -307,6 +307,35 @@ class HTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_lan_access_rules(self):
+        access = rm.access_mode
+        self.assertEqual(access("127.0.0.1", "127.0.0.1", "localhost:8768", 8768), "local")
+        self.assertIsNone(access("192.168.1.20", "192.168.1.10", "192.168.1.10:8768", 8768))
+        for host in ("192.168.1.10:8768", "emm5pro.local:8768"):
+            self.assertEqual(access("192.168.1.20", "192.168.1.10", host, 8768, True, "emm5pro.local"), "lan")
+        for host in ("evil.example:8768", "localhost:8768", "127.0.0.1:8768"):
+            self.assertIsNone(access("192.168.1.20", "192.168.1.10", host, 8768, True, "emm5pro.local"))
+        self.assertIsNone(access("8.8.8.8", "192.168.1.10", "192.168.1.10:8768", 8768, True))
+        self.assertIsNone(access("192.168.1.20", "8.8.8.8", "8.8.8.8:8768", 8768, True))
+
+    def test_lan_is_read_only_even_with_valid_control_token(self):
+        port = self.server()
+        self.monitor.snapshot = {"runners": [{"manageable": True}], "ci_policy": {"manageable": True}}
+        with patch.object(rm, "access_mode", return_value="lan"):
+            status, body = self.request(port, "GET", "/")
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"test-token", body)
+            self.assertIn(b"read only", body)
+            status, body = self.request(port, "GET", "/api/status")
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertFalse(data["runners"][0]["manageable"])
+            self.assertFalse(data["ci_policy"]["manageable"])
+            headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token"}
+            for path in ("/api/control", "/api/ci-policy", "/api/storage"):
+                self.assertEqual(self.request(port, "POST", path, headers, "{}")[0], 403)
+        self.assertTrue(self.monitor.snapshot["runners"][0]["manageable"])
+
     def test_dashboard_and_csrf(self):
         port = self.server()
         code, body = self.request(port, "GET", "/")
