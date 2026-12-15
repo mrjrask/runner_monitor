@@ -373,6 +373,40 @@ def runner_display_name(name, host, project, repository_scoped):
     return name
 
 
+def active_progress(root, config, active, rows):
+    """Read only a live guard belonging to this runner's current job."""
+    if not active or rows is None:
+        return None
+    try:
+        work = config_value(config, 'workFolder', '_work')
+        if not isinstance(work, str):
+            return None
+        path = root / work / '_temp' / 'runner-monitor-progress.json'
+        if path.is_symlink() or path.stat().st_size > 8192:
+            return None
+        data = read_json(path)
+        if not isinstance(data, dict):
+            return None
+        pid = data.get('pid')
+        started = data.get('started')
+        if (type(pid) is not int or pid not in rows or 'ci_guard.py' not in rows[pid][3]
+                or type(started) not in (int, float) or not active['started'] - 2 <= started <= time.time() + 2):
+            return None
+        phase, kind, percent = data.get('phase'), data.get('kind'), data.get('percent')
+        if not isinstance(phase, str) or len(phase) > 100 or kind not in ('tests', 'phases', 'count', 'unknown'):
+            return None
+        if percent is not None and (type(percent) is not int or not 0 <= percent <= 100):
+            return None
+        out = {'phase': phase, 'kind': kind, 'percent': percent}
+        for key in ('completed', 'total'):
+            v = data.get(key)
+            if type(v) is int and 0 <= v <= 1000000:
+                out[key] = v
+        return out
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def local_snapshot(args):
     rows = process_table()
     host = socket.gethostname()
@@ -397,6 +431,7 @@ def local_snapshot(args):
             'status': status, 'cpu': cpu if rows is not None else None,
             'ram': ram if rows is not None else None, 'processes': count,
             'job': active if worker else None, 'history': history,
+            'progress': active_progress(root, config, active, rows) if worker else None,
             'manageable': bool(args.manage and platform.system() == 'Darwin' and
                                info.get('plist') == str(HOME / 'Library/LaunchAgents' /
                                                         (str(info.get('label')) + '.plist')))
@@ -611,7 +646,7 @@ class Monitor:
 
 HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Actions Runner Monitor</title><style>
 :root{color-scheme:dark;--bg:#10151c;--panel:#181f29;--line:#303b49;--text:#e7edf5;--muted:#99a8bb;--blue:#70aafa;--green:#49d59a;--yellow:#f2c36a;--red:#ff8585}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px -apple-system,BlinkMacSystemFont,system-ui,sans-serif}main{max-width:1600px;margin:auto;padding:18px 22px}header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}h1{font-size:24px;margin:0 0 4px;letter-spacing:-.6px}h2{font-size:15px;margin:0;overflow-wrap:anywhere}h3{font-size:12px;color:var(--muted);margin:12px 0 6px}.muted,small{color:var(--muted)}small{font-size:11px}.summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin:10px 0}.tile{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 12px}.big{font-size:23px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:3px}.top,.line{display:flex;justify-content:space-between;gap:8px;align-items:center}.status{font-size:11px;font-weight:650;white-space:nowrap}.status:before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin-right:5px;vertical-align:1px}.Active,.Succeeded{color:var(--green)}.Listening,.Idle{color:var(--blue)}.Stopped,.Offline,.Failed{color:var(--red)}.Unknown,.Canceled,.Cancelled,.Unavailable{color:var(--yellow)}.scope,.path{overflow-wrap:anywhere}.path{font-size:11px;color:var(--muted);margin-top:3px}.foot{margin-top:18px;color:var(--muted);font-size:11px;line-height:1.55}a{color:var(--blue)}.warning{color:var(--yellow);margin:6px 0;overflow-wrap:anywhere}.warning:empty,.notice:empty{display:none}button,input,select{background:var(--panel);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 9px;font:inherit}button{cursor:pointer}button:hover:not(:disabled){border-color:var(--blue)}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:2px}button:disabled{opacity:.45;cursor:not-allowed}.panel{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}.table-toolbar{padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.filters{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.filters input{width:185px}.table-wrap{overflow:auto}.runner-table{width:100%;border-collapse:collapse;min-width:890px;font-variant-numeric:tabular-nums}.runner-table th{text-align:left;color:var(--muted);font-size:11px;font-weight:600;background:var(--bg);padding:8px 10px;white-space:nowrap}.runner-table td{padding:7px 10px;border-top:1px solid var(--line);vertical-align:middle}.runner-table tr.active-row{background:rgba(73,213,154,.045)}.runner-table tr.problem-row{background:rgba(255,133,133,.045)}.runner-table tr:hover{background:rgba(112,170,250,.055)}.runner-table .number{text-align:right;white-space:nowrap}.runner-table .runner-name{font-weight:650;color:var(--text);white-space:nowrap}.runner-table .secondary{font-size:11px;color:var(--muted);display:block;margin-top:2px}.runner-table .job-cell{max-width:210px;overflow-wrap:anywhere}.runner-table .detail-toggle{font-size:11px;padding:4px 8px;white-space:nowrap}.runner-table .detail-toggle[aria-expanded=true]{border-color:var(--blue);color:var(--blue)}.runner-table .last-result{white-space:nowrap}.runner-table .empty{padding:18px;text-align:center;color:var(--muted)}.detail-panel{border-top:1px solid var(--line);padding:12px;background:var(--bg)}.detail-panel[hidden]{display:none}.detail-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}.detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.detail-grid section{min-width:0}.detail-info{overflow-wrap:anywhere;font-size:12px}.history{max-height:190px;overflow:auto;margin-top:4px}.entry{display:grid;grid-template-columns:1fr auto;gap:3px 8px;padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.entry small{grid-column:1/-1}.entry:last-child{border:0}.detail-grid h3{margin-top:3px}.details-text{font-size:12px;margin:4px 0}.overview{display:grid;grid-template-columns:minmax(0,3fr) minmax(220px,1fr);gap:8px;margin:10px 0}.overview .extension{margin:0;padding:10px 12px}.overview .extension h2{margin:0 0 7px}.overview .controls{margin-top:5px}.overview p{margin:5px 0}.host-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 10px}.host-metric{min-width:0}.host-metric strong{display:block;font-size:15px;margin-top:2px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.host-metric small{display:block}.host-metric.disk{grid-column:span 2}.ext-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:13px 0 8px}.ext-tabs button[aria-pressed=true]{background:var(--panel);border-color:var(--blue);color:var(--blue)}.ext-tabs button{background:transparent}.extension[hidden],.ext-tabs [hidden]{display:none!important}.extension{margin:0 0 8px}.subtle{font-size:11px;color:var(--muted)}@media(max-width:900px){main{padding:12px}.summary{grid-template-columns:repeat(3,minmax(0,1fr))}.overview{grid-template-columns:1fr}.host-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:520px){.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.host-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.filters input{width:150px}.big{font-size:20px}}
-</style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header>
+.job-progress{margin-top:4px;min-width:90px;max-width:210px}.job-progress progress{width:100%;height:6px;display:block;accent-color:var(--green)}.job-progress .secondary{font-size:10px;line-height:1.3}.job-progress progress:indeterminate{accent-color:var(--blue)}</style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header>
 <section id="summary" class="summary" aria-label="Runner totals"></section>
 <section id="overview" class="overview" aria-label="Host resources and CI settings"></section>
 <div id="message" class="warning" role="status"></div>
@@ -652,7 +687,7 @@ function renderDetails(data,visible){
     if(r.github_error)add(info,'div',r.github_error,'warning');if(r.queue_error)add(info,'div','Queue: '+r.queue_error,'warning');
     const jobs=add(grid,'section');add(jobs,'h3','Current job');
     add(jobs,'div',r.job?r.job.name:r.status==='Active'?'Active worker · name unavailable':'No active worker');
-    if(r.job)add(jobs,'div',(r.job.project||'Unknown project')+' · '+duration(Date.now()/1000-r.job.started)+' elapsed','path');
+    if(r.job)add(jobs,'div',(r.job.project||'Unknown project')+' · '+duration(Date.now()/1000-r.job.started)+' elapsed','path');showProgress(jobs,r);
     add(jobs,'h3','Management');if(!r.manageable)add(jobs,'div','Management unavailable','muted');else if(window.runnerControls)window.runnerControls(jobs,r);
     const history=add(grid,'section');add(history,'h3','Recent completed jobs');const list=add(history,'div',undefined,'history');
     if(!(r.history||[]).length)add(list,'div','No observed completions yet.','muted');
@@ -670,6 +705,17 @@ function render(d){
     for(const [label,v,cls] of [['Runners',rs.length,''],['Active',rs.filter(x=>x.status==='Active').length,'Active'],['Listening',rs.filter(x=>x.status==='Listening').length,'Listening'],['Needs attention',rs.filter(attention).length,'Unknown'],['Queued workflows',queued,''],['Runner RSS',rs.length&&rs.every(x=>x.ram!=null)?fmt(rs.reduce((a,x)=>a+x.ram,0))+' MB':'—','']]){const e=add(sum,'div',undefined,'tile');add(e,'div',label,'muted');add(e,'div',v,'big '+cls)}
     renderTable(d);
 }
+function showProgress(parent,r){
+    if(r.status!=='Active')return;
+    const p=r.progress,box=add(parent,'div',undefined,'job-progress');
+    const bar=add(box,'progress');bar.max=100;
+    const measured=p&&Number.isInteger(p.percent)&&p.percent>=0&&p.percent<=100;
+    if(measured)bar.value=p.percent;
+    const label=measured?p.percent+'% '+(p.kind==='tests'?'tests':'phases')+' · '+p.phase:
+        p?.kind==='count'?(p.completed??0)+' tests completed · total unknown':p?.phase||'Progress not reported';
+    bar.setAttribute('aria-label',label);
+    add(box,'span',label,'secondary');
+}
 function renderTable(d){
     const active=document.activeElement,focusKey=active?.dataset?.focusKey;
     const rs=filteredRunners(d),parent=$('runners');$('runner-count').textContent=rs.length+' / '+(d.runners||[]).length;
@@ -682,7 +728,7 @@ function renderTable(d){
         const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');
         add(add(tr,'td'),'span',r.status||'Unknown','status '+(r.status||'Unknown'));
         const gh=add(tr,'td');add(gh,'span',r.github||'—',r.github?'status '+r.github:'muted');if(r.github_error||r.queue_error)gh.title=[r.github_error,r.queue_error].filter(Boolean).join('\n');
-        const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');
+        const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r);
         add(tr,'td',r.cpu==null?'—':fmt(r.cpu),'number');add(tr,'td',fmt(r.ram),'number');add(tr,'td',fmt(r.queued),'number');
         const j=recent(r),last=add(tr,'td',undefined,'last-result');add(last,'span',j?.result||'—',j?.result?'status '+j.result:'muted');if(j){add(last,'span',duration(j.duration),'secondary');last.title=j.name+' · '+clock(j.finished)}
         const controls=add(tr,'td');if(r.manageable&&window.runnerControls)window.runnerControls(controls,r,true);else add(controls,'span','—','muted');

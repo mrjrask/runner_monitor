@@ -155,6 +155,74 @@ def configured_minimum(path=None):
     return 10
 
 
+class Progress:
+    """Small atomic status file, scoped to the active runner's temporary folder."""
+    def __init__(self):
+        temp = os.environ.get("RUNNER_TEMP")
+        self.path = Path(temp) / "runner-monitor-progress.json" if temp and os.environ.get("GITHUB_ACTIONS") == "true" else None
+        self.started = time.time()
+        self.last = None
+        self.phase = "Preparing"
+        self.percent = None
+        self.kind = "unknown"
+        self.completed = None
+        self.total = None
+        self.test_cases = set()
+
+    def update(self, phase, percent=None, kind="unknown", completed=None, total=None):
+        self.phase, self.percent, self.kind = phase, percent, kind
+        self.completed, self.total = completed, total
+        if self.path is None:
+            return
+        state = {"pid": os.getpid(), "started": self.started, "phase": phase,
+                 "percent": percent, "kind": kind, "completed": completed, "total": total}
+        if state == self.last:
+            return
+        temp = self.path.with_name(self.path.name + "." + str(os.getpid()) + ".tmp")
+        try:
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            temp.replace(self.path)
+            self.last = state
+        except OSError:
+            pass
+
+    def line(self, raw):
+        line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).strip()
+        # Explicit checkpoint counts are phases, not equal-duration estimates.
+        marker = re.fullmatch(r"CI_PROGRESS (\d+)/(\d+) ([A-Za-z0-9 /+_.()-]{1,80})", line)
+        if marker:
+            done, total = map(int, marker.group(1, 2))
+            if 0 <= done <= total <= 100 and total > 0:
+                self.test_cases.clear()
+                self.update(marker[3], round(100 * done / total), "phases", done, total)
+            return
+        # pytest's standard terminal reporter prints actual suite progress.
+        if re.search(r"^[.\w /\\:\[\]\-]+.*\[\s*(\d{1,3})%\]\s*$", line):
+            match = re.search(r"\[\s*(\d{1,3})%\]\s*$", line)
+            if match and 0 <= int(match[1]) <= 100:
+                self.update("pytest tests", int(match[1]), "tests")
+                return
+        # XCTest reports each completed case, but often no total until the
+        # final summary. Show the observed count without inventing a percent.
+        case = re.search(r"Test Case '(.+?)' (?:passed|failed|skipped)\b", line)
+        if case:
+            self.test_cases.add(case[1])
+            self.update("XCTest cases", None, "count", len(self.test_cases))
+            return
+        # XCTest/Swift final suite totals cannot be used as a live denominator.
+        # Keep phase information separate from test percentages.
+
+    def close(self):
+        if self.path is not None:
+            try:
+                state = json.loads(self.path.read_text())
+                if state.get("pid") == os.getpid():
+                    self.path.unlink()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
     lock_dir = lock_dir or Path.home() / ".local/share/ci-host-locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -163,6 +231,8 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "r+") as lock:
         deadline = time.monotonic() + wait
+        progress = Progress()
+        progress.update("Waiting for shared build slot")
         print("Waiting for shared CI build slot...", flush=True)
         while True:
             try:
@@ -170,6 +240,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
+                    progress.close()
                     raise RuntimeError("Timed out waiting for shared CI build slot")
                 time.sleep(2)
         print("Shared CI build slot acquired", flush=True)
@@ -185,6 +256,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
         try:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, interrupted)
+            progress.update("Preparing build and checking storage")
             if cleanup:
                 measured_clean(root, lock_dir)
             require_space(root, max(minimum, configured_minimum()))
@@ -194,7 +266,20 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             print(f"CI parallelism: {workers} workers (not a hard CPU affinity limit)", flush=True)
             env = {**os.environ, "CI_BUILD_WORKERS": str(workers),
                    "PYTEST_XDIST_AUTO_NUM_WORKERS": str(workers)}
-            child = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, pass_fds=(lock.fileno(),))
+            progress.update("Running checks")
+            # Forward output unchanged; parse only recognized progress markers.
+            # Use unbuffered Python output where possible.
+            env["PYTHONUNBUFFERED"] = "1"
+            if progress.path is None:
+                child = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, pass_fds=(lock.fileno(),))
+            else:
+                child = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
+                                         pass_fds=(lock.fileno(),), stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+                with child.stdout:
+                    for line in child.stdout:
+                        print(line, end="", flush=True)
+                        progress.line(line)
             return child.wait()
         finally:
             if child is not None and child.poll() is None:
@@ -208,6 +293,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                     child.wait()
             try:
                 if cleanup:
+                    progress.update("Cleaning build caches")
                     measured_clean(root, lock_dir)
                     try:
                         print(f"CI free space after cleanup: {shutil.disk_usage(root).free / GIB:.1f} GiB",
@@ -215,6 +301,7 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
                     except OSError:
                         print("::warning::Could not measure post-cleanup disk space", flush=True)
             finally:
+                progress.close()
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
                 # Closing the file releases our descriptor; don't explicitly

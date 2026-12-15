@@ -20,6 +20,7 @@ const {chromium} = require('playwright');
             status:name==='ski'?'Active':'Listening',github:name==='ski'?'Active':'Idle',
             cpu:name==='ski'?72.4:0,ram:name==='ski'?531:42,processes:3,
             manageable:true,queued:0,github_updated:now,
+            progress:name==='ski'?{phase:'pytest tests',percent:42,kind:'tests'}:null,
             job:name==='ski'?{name:'ios',project:'mrjrask/ski',started:now-40}:null,
             history:[{name:'quality',result:name==='apex'?'Failed':'Succeeded',finished:now-60,duration:42,project:'mrjrask/'+name}]
         }));
@@ -48,6 +49,8 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        assert.equal(await page.locator('#runners progress').count(),1);
+        assert.match(await page.locator('#runners').innerText(),/42% tests/);
         assert.equal(await page.getByRole('button',{name:'Stop all',exact:true}).isEnabled(),true);
         assert.equal(await page.getByRole('button',{name:'stop mrjrask/ski',exact:true}).isDisabled(),true);
         page.once('dialog',dialog=>dialog.accept());
