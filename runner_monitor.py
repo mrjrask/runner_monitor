@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import datetime as dt
 import json
 import os
@@ -653,7 +654,7 @@ HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 <section class="panel" aria-label="Runners"><div class="table-toolbar"><div><h2>Runners <small id="runner-count"></small></h2></div><div class="filters"><button id="start-all" type="button">Start all</button><button id="stop-all" type="button">Stop all</button><input id="runner-search" type="search" placeholder="Find a runner…" aria-label="Find a runner"><select id="runner-filter" aria-label="Filter runners"><option value="all">All statuses</option><option value="active">Active</option><option value="idle">Listening</option><option value="attention">Needs attention</option></select><select id="runner-sort" aria-label="Sort runners"><option value="attention">Active / issues first</option><option value="name">Project A–Z</option><option value="cpu">Highest CPU</option><option value="ram">Highest memory</option></select></div></div>
 <div class="table-wrap"><table class="runner-table"><thead><tr><th scope="col">Project / runner</th><th scope="col">Local</th><th scope="col">GitHub</th><th scope="col">Current job</th><th scope="col" class="number">CPU %</th><th scope="col" class="number">RSS MB</th><th scope="col" class="number">Queued</th><th scope="col">Last result</th><th scope="col">Service</th><th scope="col">Details</th></tr></thead><tbody id="runners"><tr><td colspan="10" class="empty">Connecting…</td></tr></tbody></table></div><div id="runner-detail" class="detail-panel" hidden></div></section>
 <nav id="extension-tabs" class="ext-tabs" aria-label="Additional monitoring views"></nav><section id="extensions"></section>
-<div class="foot">CPU is summed process CPU (% of one core); RSS may include shared pages. Queues are repository-wide workflow counts, not runner assignments. History is locally observed, not all GitHub runs. Listening does not guarantee GitHub connectivity. Localhost only · management is opt-in.</div></main><script>
+<div class="foot">CPU is summed process CPU (% of one core); RSS may include shared pages. Queues are repository-wide workflow counts, not runner assignments. History is locally observed, not all GitHub runs. Listening does not guarantee GitHub connectivity. Localhost management · optional read-only LAN access.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return (Math.floor(s/3600)?Math.floor(s/3600)+'h ':'')+Math.floor(s%3600/60)+'m '+s%60+'s'};
 let paused=false,working=false,lastData=null,selectedRunner=null;
 $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
@@ -754,6 +755,8 @@ def parse_args(argv=None):
     parser.set_defaults(projects={})
     parser.add_argument('--state', type=Path, default=STATE_DIR)
     parser.add_argument('--port', type=int, default=8768)
+    parser.add_argument('--lan', action=argparse.BooleanOptionalAction, default=False,
+                        help='Allow read-only dashboard access from private IPv4 networks')
     parser.add_argument('--summary-port', type=int, default=8769, help='Read-only loopback metrics port; 0 disables')
     parser.add_argument('--interval', type=float, default=3)
     parser.add_argument('--github', action='store_true', default=False)
@@ -770,7 +773,7 @@ def parse_args(argv=None):
             conf = json.loads(preliminary.config.expanduser().read_text())
             if not isinstance(conf, dict):
                 raise ValueError('expected an object')
-            for key in ('github', 'manage', 'notify', 'no_browser'):
+            for key in ('github', 'manage', 'notify', 'no_browser', 'lan'):
                 if key in conf and not isinstance(conf[key], bool):
                     raise ValueError(key + ' must be boolean')
             for key in ('root', 'remote'):
@@ -785,7 +788,7 @@ def parse_args(argv=None):
             parser.set_defaults(projects=projects)
             parser.set_defaults(**{key: value for key, value in conf.items()
                                    if key in ('root', 'remote', 'github', 'manage', 'notify', 'no_browser',
-                                              'port', 'summary_port', 'interval')})
+                                              'port', 'summary_port', 'interval', 'lan')})
         except (OSError, ValueError) as exc:
             parser.error('Invalid config: ' + str(exc))
     args = parser.parse_args(incoming)
@@ -801,14 +804,49 @@ def parse_args(argv=None):
     return args
 
 
-def make_handler(monitor, port, token, metrics_only=False):
+# Restrict network viewing to RFC 1918 IPv4 clients. Do not trust proxy headers.
+LAN_NETWORKS = tuple(ipaddress.ip_network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+
+
+def private_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+        return any(address in network for network in LAN_NETWORKS)
+    except (ipaddress.AddressValueError, TypeError):
+        return False
+
+
+def access_mode(peer, destination, host, port, lan=False, hostname=None):
+    """Reject unexpected Host headers, including DNS rebinding attempts."""
+    if peer == '127.0.0.1' and destination == '127.0.0.1' and host in (
+            f'127.0.0.1:{port}', f'localhost:{port}'):
+        return 'local'
+    if not lan or not private_ipv4(destination) or not (private_ipv4(peer) or peer == '127.0.0.1'):
+        return None
+    hostname = (hostname or socket.gethostname()).rstrip('.').lower()
+    short = hostname.split('.')[0]
+    allowed = {f'{destination}:{port}', f'{hostname}:{port}', f'{short}.local:{port}'}
+    return 'lan' if isinstance(host, str) and host.lower() in allowed else None
+
+
+def read_only_snapshot(snapshot):
+    # Never mutate the shared snapshot or issue a management capability to LAN clients.
+    return {**snapshot, 'access_mode': 'lan',
+            'runners': [{**runner, 'manageable': False} for runner in snapshot.get('runners', [])],
+            'ci_policy': {**snapshot.get('ci_policy', {}), 'manageable': False}}
+
+
+def make_handler(monitor, port, token, metrics_only=False, lan=False):
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
             self.connection.settimeout(10)
 
-        def allowed(self):
-            return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+        def mode(self):
+            if len(self.headers.get_all('Host', [])) != 1:
+                return None
+            return access_mode(self.client_address[0], self.connection.getsockname()[0],
+                               self.headers.get('Host'), port, lan and not metrics_only)
 
         def respond(self, data, code=200, content_type='application/json'):
             body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
@@ -824,7 +862,8 @@ def make_handler(monitor, port, token, metrics_only=False):
 
         def do_GET(self):
             # The dedicated metrics listener exposes only anonymous aggregate counts.
-            if not metrics_only and not self.allowed():
+            mode = self.mode()
+            if not metrics_only and mode is None:
                 self.send_error(403)
                 return
             path = urlsplit(self.path)
@@ -833,12 +872,15 @@ def make_handler(monitor, port, token, metrics_only=False):
             elif metrics_only:
                 self.send_error(404)
             elif path.path == '/':
-                page = HTML.replace('<head>', '<head><meta name="control-token" content="' + token + '">', 1)
+                page = HTML.replace('<head>', '<head><meta name="control-token" content="' +
+                                    (token if mode == 'local' else '') + '">', 1)
+                if mode == 'lan':
+                    page = page.replace('<div id="message"', '<p class="warning">Local network view — read only. Open localhost on the Mac to manage runners.</p><div id="message"', 1)
                 self.respond(page.encode(), content_type='text/html; charset=utf-8')
             elif path.path == '/dashboard.js':
                 self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
             elif path.path == '/api/status':
-                self.respond(monitor.snapshot)
+                self.respond(read_only_snapshot(monitor.snapshot) if mode == 'lan' else monitor.snapshot)
             elif path.path == '/api/storage':
                 self.respond(monitor.storage.get())
             elif path.path == '/api/history':
@@ -848,7 +890,7 @@ def make_handler(monitor, port, token, metrics_only=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or not self.allowed() or self.path not in ('/api/control', '/api/ci-policy', '/api/storage'):
+            if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage'):
                 self.send_error(403)
                 return
             origin = self.headers.get('Origin')
@@ -891,7 +933,8 @@ def main():
     token = secrets.token_urlsafe(32)
     servers = []
     try:
-        server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(monitor, args.port, token))
+        server = ThreadingHTTPServer(('0.0.0.0' if args.lan else '127.0.0.1', args.port),
+                                     make_handler(monitor, args.port, token, lan=args.lan))
         servers.append(server)
         if args.summary_port:
             metrics = ThreadingHTTPServer(('127.0.0.1', args.summary_port),
@@ -907,6 +950,8 @@ def main():
             threading.Thread(target=extra.serve_forever, daemon=True).start()
         url = f'http://127.0.0.1:{args.port}/'
         print(f'Runner monitor: {url}', flush=True)
+        if args.lan:
+            print(f'LAN read-only dashboard: http://{socket.gethostname().split(".")[0]}.local:{args.port}/', flush=True)
         if not args.no_browser:
             webbrowser.open(url)
         server.serve_forever()
