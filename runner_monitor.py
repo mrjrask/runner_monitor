@@ -674,7 +674,7 @@ class Monitor:
             else:
                 path.unlink(missing_ok=True)
             return {'message': 'Guarded builds paused; running builds continue' if action == 'pause'
-                    else 'Guarded builds resumed'}
+                    else 'Guarded builds resumed', 'paused': path.is_file()}
         projects = self.queue_projects()
         project = data.get('project')
         if action != 'clear_all' and (not isinstance(project, str) or project not in projects):
@@ -1025,7 +1025,11 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
             elif path.path == '/dashboard.js':
                 self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
             elif path.path == '/api/status':
-                self.respond(read_only_snapshot(monitor.snapshot) if mode == 'lan' else monitor.snapshot)
+                snapshot = monitor.snapshot
+                # The marker can change from Terminal or another dashboard between polls.
+                if 'queue_policy' in snapshot:
+                    snapshot = {**snapshot, 'queue_policy': {**snapshot['queue_policy'], 'paused': pause_path().is_file()}}
+                self.respond(read_only_snapshot(snapshot) if mode == 'lan' else snapshot)
             elif path.path == '/api/storage':
                 self.respond(monitor.storage.get())
             elif path.path == '/api/history':
