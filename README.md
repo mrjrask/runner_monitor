@@ -217,3 +217,11 @@ From another device on your trusted private IPv4 network, open `http://<Mac-LAN-
 
 LAN viewing is unencrypted and unauthenticated; private repository names, job history and resource information are visible to permitted network clients. Use only on trusted networks. Do not forward this port on your router or expose it via a public reverse proxy. Private VPN networks may also be reachable. Disable LAN viewing with `bash install.sh --no-lan`.
 
+
+
+## Queue management
+
+Open the Queue tab on localhost with GitHub integration and management enabled. It displays queued, pending and requested workflow runs, plus in-progress runs. Clear All Queues and Clear Project Queue request cancellation only for pending statuses after a fresh GitHub status check. Cancellation is not atomic with the status check; a run can start during that interval. Individual active-run cancellation requires separate confirmation and affects the entire workflow, not just a runner's job. Bulk cancellation enumerates pending run IDs (up to 1,000 per status), reports requested/skipped/failed counts, and never force-cancels workflows. The authenticated GitHub CLI needs permission to write Actions in the affected repositories.
+
+Pause Guarded Builds persists a marker at `~/.local/share/ci-host-locks/pause-builds`. Updated CI guards wait before acquiring the build slot; the current guarded build continues. Resume removes the marker. This is a cooperative pause, not a GitHub scheduling suspension: GitHub may assign jobs and unguarded setup/quick checks can still run. Job timeouts continue counting, so resume before those expire. All participating workflows must use the updated guard. Queue management is localhost-only; LAN viewers can inspect queues but cannot change them.
+
