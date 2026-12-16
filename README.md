@@ -188,6 +188,10 @@ Choose your actual volume name. The whole new runner and its checkout/work direc
 
 
 
+## iPhone and mobile dashboard
+
+The same dashboard URL automatically switches to a touch-friendly card layout at widths of 600 CSS pixels or less. Cards show runner status, current job, live progress, CPU, memory, queued runs and latest result. Search, filters, expandable details and the lower monitoring tabs remain available. Desktop browsers retain the compact table. LAN access remains read-only, including on iPhone; no additional service or port is needed.
+
 ## Compact dashboard
 
 The overview shows host health, runner totals and the persistent CI worker setting. The runner table presents one row per registration, with local and GitHub status, active job, CPU (percent of one core), RSS, repository queue and most recent observed result. Active runners and failures are prioritized by default; search, status filters and sorting remain selected during refresh.

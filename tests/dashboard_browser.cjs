@@ -126,8 +126,30 @@ const {chromium} = require('playwright');
         assert.match(await guard.innerText(),/Read only/);
         assert.equal(await page.getByRole('button',{name:'Resume Guarded Builds',exact:true}).isDisabled(),true);
         await page.setViewportSize({width:390,height:844});
-        const fits=await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2);
-        assert.ok(fits,'narrow screens should scroll the table, not the entire page');
+        const cards=page.locator('#mobile-runners .mobile-card');
+        assert.equal(await cards.count(),7);
+        assert.ok(await cards.first().isVisible());
+        assert.equal(await page.locator('.runner-table').isVisible(),false);
+        assert.match(await cards.first().innerText(),/mrjrask\/ski/);
+        assert.match(await cards.first().innerText(),/42% tests/);
+        await page.getByRole('searchbox',{name:'Find a runner'}).fill('apex');
+        assert.equal(await cards.count(),1);
+        await cards.first().getByRole('button',{name:'View details for mrjrask/apex'}).click();
+        assert.ok(await page.locator('#runner-detail').isVisible());
+        await page.getByRole('button',{name:'Close',exact:true}).click();
+        await page.getByRole('searchbox',{name:'Find a runner'}).fill('');
+        // A LAN snapshot must not expose controls in the mobile card.
+        snapshot.runners=snapshot.runners.map(r=>({...r,manageable:false}));
+        snapshot.ci_policy.manageable=false;
+        await page.waitForFunction(()=>document.querySelector('#start-all').disabled);
+        assert.equal(await cards.first().getByRole('button').count(),1);
+        for(const width of [320,390,430]){
+            await page.setViewportSize({width,height:844});
+            assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),'mobile page must fit '+width+'px');
+        }
+        await page.setViewportSize({width:1440,height:900});
+        assert.ok(await page.locator('.runner-table').isVisible());
+        assert.equal(await page.locator('#mobile-runners').isVisible(),false);
         assert.deepEqual(errors,[]);
         console.log('Compact dashboard browser regression passed');
     } finally {
