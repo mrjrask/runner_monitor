@@ -102,7 +102,7 @@
             if (!policyDirty && !policySaving) workerInput.value = p.workers;
             workerInput.disabled = !p.manageable || policySaving;
             workerSave.disabled = !p.manageable || policySaving;
-            policyText.textContent = 'One build slot · 1–' + p.max_workers + ' workers · applies to future guarded builds, not a hard CPU limit.';
+            policyText.textContent = 'Automatic N−1 maximum: ' + p.max_workers + ' workers · one build slot · lower priority (+5 nice). Save the maximum to use automatic mode; choose fewer workers if needed. Applies to future guarded builds, not a hard CPU limit.';
         }
     }
     const storage = section('Runner storage management');

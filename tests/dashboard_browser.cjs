@@ -28,7 +28,7 @@ const {chromium} = require('playwright');
             host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
                 memory_free_percent:48,temperature_c:null,thermal_speed_limit_percent:null,
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
-            ci_policy:{workers:4,max_workers:15,manageable:true},queue_policy:{paused:false,manageable:true}};
+            ci_policy:{workers:14,max_workers:14,manageable:true},queue_policy:{paused:false,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
             stats:[],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
         let saved=null,historyHours=null,controlRequest=null,queueRequests=[];
@@ -100,6 +100,9 @@ const {chromium} = require('playwright');
         await page.locator('#view-jobs tbody tr').first().waitFor();
         assert.equal(await page.locator('#view-jobs tbody tr').count(),7);
         const workers=page.getByRole('spinbutton',{name:'Parallel test/build workers'});
+        assert.equal(await workers.inputValue(),'14');
+        assert.equal(await workers.getAttribute('max'),'14');
+        await page.getByText(/Automatic N−1 maximum: 14 workers/).waitFor();
         await workers.fill('6');
         await page.getByRole('button',{name:'Save workers'}).click();
         await page.getByText('Applies to the next guarded build').waitFor();

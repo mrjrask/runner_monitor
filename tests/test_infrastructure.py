@@ -16,14 +16,21 @@ class InfrastructureTests(unittest.TestCase):
     def test_worker_policy_is_persistent_and_bounded(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "policy.json"
-            self.assertEqual(ci_guard.worker_count(path, 15), 4)
+            self.assertEqual(ci_guard.worker_count(path, 15), 14)
+            self.assertEqual(ci_guard.worker_count(path, 1), 1)
+            path.write_text(json.dumps({'workers': 4, 'min_free_gib': 20}))
+            self.assertEqual(ci_guard.worker_count(path, 15), 14)
             runner_monitor.save_workers(6, path, 15)
             self.assertEqual(ci_guard.worker_count(path, 15), 6)
-            self.assertEqual(ci_guard.worker_count(path, 4), 4)
-            for bad in (0, 16, True, "5", None):
+            self.assertEqual(ci_guard.worker_count(path, 4), 3)
+            for bad in (0, 15, 16, True, "5", None):
                 with self.assertRaises(ValueError):
                     runner_monitor.save_workers(bad, path, 15)
-            self.assertEqual(json.loads(path.read_text())["workers"], 6)
+            self.assertEqual(json.loads(path.read_text())["workers_override"], 6)
+            runner_monitor.save_workers(14, path, 15)
+            self.assertEqual(ci_guard.worker_count(path, 8), 7)
+            self.assertIsNone(json.loads(path.read_text())["workers_override"])
+            self.assertEqual(json.loads(path.read_text())["min_free_gib"], 20)
 
     def test_cleanup_only_ignored_build_files(self):
         with tempfile.TemporaryDirectory() as d:
@@ -128,7 +135,7 @@ class InfrastructureTests(unittest.TestCase):
             root = Path(d).resolve()
             with patch.object(ci_guard, "require_space"), patch.object(ci_guard, "worker_count", return_value=3):
                 result = ci_guard.run_locked(root, ["python3", "-c",
-                    "import os; assert os.environ['CI_BUILD_WORKERS']=='3' and os.environ['PYTEST_XDIST_AUTO_NUM_WORKERS']=='3'"],
+                    f"import os; assert os.environ['CI_BUILD_WORKERS']=='3' and os.environ['PYTEST_XDIST_AUTO_NUM_WORKERS']=='3'; assert os.getpriority(os.PRIO_PROCESS, 0) >= {min(19, os.getpriority(os.PRIO_PROCESS, 0) + 5)}"],
                     10, 1, cleanup=False, lock_dir=root)
             self.assertEqual(result, 0)
 
