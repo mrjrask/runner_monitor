@@ -26,7 +26,7 @@ const {chromium} = require('playwright');
         }));
         const snapshot={host:'emm5pro.local',cores:15,runners,hosts:[],updated:now,github_enabled:true,
             host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
-                memory_free_percent:48,temperature_c:null,thermal_speed_limit_percent:null,
+                memory_free_percent:48,temperature_c:48.8,temperature_source:'macmon (CPU sensor average)',thermal_state:'Nominal',thermal_speed_limit_percent:null,
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
             ci_policy:{workers:14,max_workers:14,manageable:true},queue_policy:{paused:false,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
@@ -57,6 +57,16 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        const temperature=page.locator('.host-metric').filter({hasText:'CPU temperature'});
+        assert.match(await temperature.innerText(),/48.8 °C/);
+        assert.equal(await temperature.getAttribute('title'),'macmon (CPU sensor average)');
+        const state=page.locator('.host-metric').filter({hasText:'Thermal state'});
+        assert.match(await state.innerText(),/Nominal/);
+        assert.equal(await page.getByText('Thermal speed limit',{exact:true}).count(),0);
+        snapshot.host_metrics.thermal_speed_limit_percent=85;
+        snapshot.host_metrics.thermal_state='Serious';
+        await page.getByText('85%',{exact:true}).waitFor();
+        assert.match(await state.innerText(),/Serious/);
         assert.equal(await page.locator('#runners progress').count(),1);
         assert.match(await page.locator('#runners').innerText(),/42% tests/);
         assert.equal(await page.getByRole('button',{name:'Stop all',exact:true}).isEnabled(),true);
@@ -99,15 +109,29 @@ const {chromium} = require('playwright');
         await page.getByRole('button',{name:'Completed jobs'}).click();
         await page.locator('#view-jobs tbody tr').first().waitFor();
         assert.equal(await page.locator('#view-jobs tbody tr').count(),7);
+        const config=page.locator('#ci-build-configuration');
+        assert.match(await config.innerText(),/Automatic N−1/);
+        assert.match(await config.innerText(),/14 of 15/);
+        assert.match(await config.innerText(),/Reduced \(\+5 nice\)/);
+        const advanced=config.locator('details');
+        assert.equal(await advanced.getAttribute('open'),null);
         const workers=page.getByRole('spinbutton',{name:'Parallel test/build workers'});
+        assert.equal(await workers.isVisible(),false);
+        await config.getByText('Advanced settings',{exact:true}).click();
         assert.equal(await workers.inputValue(),'14');
         assert.equal(await workers.getAttribute('max'),'14');
-        await page.getByText(/Automatic N−1 maximum: 14 workers/).waitFor();
         await workers.fill('6');
         await page.getByRole('button',{name:'Save workers'}).click();
         await page.getByText('Applies to the next guarded build').waitFor();
         assert.equal(saved,6);
         assert.equal(await workers.inputValue(),'6');
+        assert.match(await config.innerText(),/Manual override/);
+        await workers.fill('14');
+        await page.getByRole('button',{name:'Save workers'}).click();
+        await page.waitForFunction(()=>document.querySelector('#ci-build-configuration').innerText.includes('Automatic N−1'));
+        assert.equal(saved,14);
+        await config.getByText('Advanced settings',{exact:true}).click();
+        assert.equal(await workers.isVisible(),false);
         const guard=page.locator('#guard-header');
         const toggle=page.locator('#guard-toggle');
         assert.equal(await guard.getAttribute('data-paused'),'false');
@@ -153,6 +177,8 @@ const {chromium} = require('playwright');
                 document.querySelector('#stop-all').disabled;
         });
         assert.equal(await cards.count(),7);
+        assert.equal(await advanced.isVisible(),false);
+        assert.match(await config.innerText(),/Automatic N−1/);
         for(const card of await cards.all()){
             assert.equal(await card.getByRole('button').count(),1);
             assert.ok(await card.getByRole('button',{name:/View details for/}).isEnabled());
