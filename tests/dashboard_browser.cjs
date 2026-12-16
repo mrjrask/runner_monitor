@@ -158,7 +158,21 @@ const {chromium} = require('playwright');
             await page.setViewportSize({width,height:844});
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),'mobile page must fit '+width+'px');
         }
+        await page.getByRole('button',{name:'Completed jobs',exact:true}).click();
+        const jobCards=page.locator('#view-jobs .job-history-card');
+        await jobCards.first().waitFor();
+        assert.equal(await jobCards.count(),7);
+        assert.equal(await page.locator('#view-jobs .job-history-table').isVisible(),false);
+        assert.match(await jobCards.filter({hasText:'mrjrask/apex'}).innerText(),/Failed/);
+        assert.match(await jobCards.first().innerText(),/0m 42s/);
+        for(const width of [320,390,430]){
+            await page.setViewportSize({width,height:844});
+            assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),'job history fits '+width+'px');
+            assert.ok(await jobCards.first().isVisible());
+        }
         await page.setViewportSize({width:1440,height:900});
+        assert.ok(await page.locator('#view-jobs .job-history-table').isVisible());
+        assert.equal(await jobCards.first().isVisible(),false);
         assert.ok(await page.locator('.runner-table').isVisible());
         assert.equal(await page.locator('#mobile-runners').isVisible(),false);
         assert.deepEqual(errors,[]);
