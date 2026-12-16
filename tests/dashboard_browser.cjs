@@ -141,8 +141,19 @@ const {chromium} = require('playwright');
         // A LAN snapshot must not expose controls in the mobile card.
         snapshot.runners=snapshot.runners.map(r=>({...r,manageable:false}));
         snapshot.ci_policy.manageable=false;
-        await page.waitForFunction(()=>document.querySelector('#start-all').disabled);
-        assert.equal(await cards.first().getByRole('button').count(),1);
+        // Start All is already disabled when no runners are stopped. Wait
+        // for the changed permission snapshot to reach the actual mobile cards.
+        await page.waitForFunction(()=>{
+            const rows=[...document.querySelectorAll('#mobile-runners .mobile-card')];
+            return rows.length===7 && rows.every(row=>row.querySelectorAll('button').length===1 &&
+                row.querySelector('button.detail-toggle')) &&
+                document.querySelector('#stop-all').disabled;
+        });
+        assert.equal(await cards.count(),7);
+        for(const card of await cards.all()){
+            assert.equal(await card.getByRole('button').count(),1);
+            assert.ok(await card.getByRole('button',{name:/View details for/}).isEnabled());
+        }
         for(const width of [320,390,430]){
             await page.setViewportSize({width,height:844});
             assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2),'mobile page must fit '+width+'px');
