@@ -1,6 +1,7 @@
-"""Read-only host telemetry; no root privileges or third-party dependencies."""
+"""Read-only host telemetry; no root privileges; optional sensor utility."""
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -43,6 +44,38 @@ def disk_metrics(paths):
     return results
 
 
+THERMAL_STATES = {"0": "Nominal", "1": "Fair", "2": "Serious", "3": "Critical"}
+
+
+def mac_thermal_state():
+    # Public Foundation API, queried using the built-in JXA bridge.
+    state = output("/usr/bin/osascript", "-l", "JavaScript", "-e",
+                   'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState',
+                   timeout=4).strip()
+    return THERMAL_STATES.get(state)
+
+
+def mac_temperature():
+    # macmon supports Apple Silicon and reads sensors without sudo. The
+    # LaunchAgent PATH includes both Homebrew locations (ARM and Intel).
+    macmon = shutil.which("macmon")
+    if macmon:
+        sample = output(macmon, "pipe", "-s", "1", "-i", "500", timeout=5)
+        for line in sample.splitlines():
+            try:
+                temp = json.loads(line)["temp"]["cpu_temp_avg"]
+            except (ValueError, TypeError, KeyError):
+                continue
+            if type(temp) in (int, float) and 0 < temp < 150:
+                return round(temp, 1), "macmon (CPU sensor average)"
+    # Preserve compatibility with the previously supported utility.
+    sensor = shutil.which("osx-cpu-temp")
+    temp = number(r"^\s*([\d.]+)\s*°?C", output(sensor)) if sensor else None
+    if temp is not None and 0 < temp < 150:
+        return round(temp, 1), "osx-cpu-temp"
+    return None, None
+
+
 def mac_metrics():
     total = number(r"^(\d+)", output("/usr/sbin/sysctl", "-n", "hw.memsize"))
     boot = number(r"sec\s*=\s*(\d+)", output("/usr/sbin/sysctl", "-n", "kern.boottime"))
@@ -57,17 +90,16 @@ def mac_metrics():
     pressure = output("/usr/bin/memory_pressure", "-Q")
     thermal = output("/usr/bin/pmset", "-g", "therm")
     speed = number(r"CPU_Speed_Limit\s*=\s*(\d+)", thermal)
-    # No documented unprivileged CPU temperature API on all Apple Silicon Macs.
-    # Optional read-only utility, if installed and reporting a valid Celsius value.
-    sensor = shutil.which("osx-cpu-temp")
-    temp = number(r"^\s*([\d.]+)\s*°?C", output(sensor)) if sensor else None
-    if temp is not None and not 0 < temp < 150:
-        temp = None
+    if speed is not None and not 0 <= speed <= 100:
+        speed = None
+    temp, temp_source = mac_temperature()
+    state = mac_thermal_state()
     return {"cpu_percent": round(100 - float(idle[-1]), 1) if idle else None,
             "memory_total_gib": round(total / GIB, 1) if total else None,
             "memory_used_gib": round(used / GIB, 1) if used is not None else None,
             "memory_free_percent": number(r"System-wide memory free percentage:\s*(\d+)%", pressure),
-            "temperature_c": temp, "thermal_speed_limit_percent": speed,
+            "temperature_c": temp, "temperature_source": temp_source,
+            "thermal_state": state, "thermal_speed_limit_percent": speed,
             "uptime_seconds": max(0, int(time.time() - boot)) if boot else None}
 
 

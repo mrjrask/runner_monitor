@@ -113,6 +113,19 @@ A sample is stored every 30 seconds per observed runner; 24-hour charts use five
 
 Availability changes are recorded in the dashboard, and optionally sent to macOS Notification Center (subject to OS notification permissions). Notifications do not require an open browser.
 
+## CPU temperature and thermal state
+
+On Apple Silicon, install the optional read-only sensor utility under the same user account as the monitor:
+
+```bash
+brew install macmon
+macmon pipe -s 1 -i 500
+```
+
+Runner Monitor automatically detects it and reads the average CPU sensor temperature from one JSON sample. No additional daemon, network endpoint, or sudo permission is needed. The older `osx-cpu-temp` utility remains a fallback. Because these utilities use hardware-specific interfaces, readings may be unavailable on unsupported machines or OS versions.
+
+The dashboard reports macOS thermal pressure using the native Foundation thermal state (Nominal, Fair, Serious, or Critical). It displays the legacy `pmset` CPU speed-limit percentage only when the operating system provides one. A normal thermal state does not imply a measured 100% speed limit; clock speeds can change for unrelated reasons.
+
 ## Runner controls
 
 Enable --manage only on a trusted local account. Actions are limited to discovered current-user actions.runner.* LaunchAgents. The UI asks for confirmation and the server rechecks the worker process and known GitHub busy status. It refuses stop/restart if a worker is active or process state is unavailable. There is an unavoidable race between that check and a newly assigned job; stop/restart only when you know the runner is idle and can tolerate an interruption. System daemons and remote runners are read-only. No arbitrary commands, runner registrations, GitHub mutations or job cancellation API are exposed.

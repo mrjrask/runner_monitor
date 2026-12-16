@@ -26,7 +26,7 @@ const {chromium} = require('playwright');
         }));
         const snapshot={host:'emm5pro.local',cores:15,runners,hosts:[],updated:now,github_enabled:true,
             host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
-                memory_free_percent:48,temperature_c:null,thermal_speed_limit_percent:null,
+                memory_free_percent:48,temperature_c:48.8,temperature_source:'macmon (CPU sensor average)',thermal_state:'Nominal',thermal_speed_limit_percent:null,
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
             ci_policy:{workers:4,max_workers:15,manageable:true},queue_policy:{paused:false,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
@@ -57,6 +57,16 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        const temperature=page.locator('.host-metric').filter({hasText:'CPU temperature'});
+        assert.match(await temperature.innerText(),/48.8 °C/);
+        assert.equal(await temperature.getAttribute('title'),'macmon (CPU sensor average)');
+        const state=page.locator('.host-metric').filter({hasText:'Thermal state'});
+        assert.match(await state.innerText(),/Nominal/);
+        assert.equal(await page.getByText('Thermal speed limit',{exact:true}).count(),0);
+        snapshot.host_metrics.thermal_speed_limit_percent=85;
+        snapshot.host_metrics.thermal_state='Serious';
+        await page.getByText('85%',{exact:true}).waitFor();
+        assert.match(await state.innerText(),/Serious/);
         assert.equal(await page.locator('#runners progress').count(),1);
         assert.match(await page.locator('#runners').innerText(),/42% tests/);
         assert.equal(await page.getByRole('button',{name:'Stop all',exact:true}).isEnabled(),true);

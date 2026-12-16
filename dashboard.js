@@ -78,13 +78,16 @@
             ['Memory (estimate)', h.memory_used_gib == null || h.memory_total_gib == null ? '—' : h.memory_used_gib + ' / ' + h.memory_total_gib + ' GiB'],
             ['Memory free indicator', value(h.memory_free_percent, '%')],
             ['CPU temperature', value(h.temperature_c, ' °C')],
-            ['Thermal speed limit', value(h.thermal_speed_limit_percent, '%')],
+            ['Thermal state', h.thermal_state || 'Unavailable'],
+            ...(h.thermal_speed_limit_percent == null ? [] : [['Thermal speed limit', value(h.thermal_speed_limit_percent, '%')]]),
             ['Uptime', h.uptime_seconds == null ? '—' : Math.floor(h.uptime_seconds/86400) + 'd ' + Math.floor(h.uptime_seconds%86400/3600) + 'h']
         ];
         for (const [label, val] of items) {
             const metric = append(hardwareList, 'div', undefined, 'host-metric');
-            append(metric, 'small', label); append(metric, 'strong', val);
-            if (label === 'CPU temperature') metric.title = 'Requires a supported read-only sensor utility.';
+            append(metric, 'small', label); append(metric, 'strong', val, label === 'Thermal state' && val === 'Critical' ? 'Failed' : label === 'Thermal state' && ['Fair','Serious'].includes(val) ? 'Unknown' : '');
+            if (label === 'CPU temperature') metric.title = h.temperature_source || (h.temperature_c == null ? 'Install macmon on Apple Silicon for optional CPU temperature readings.' : 'Reported CPU sensor temperature.');
+            if (label === 'Thermal state') metric.title = 'macOS-reported thermal pressure, not a CPU utilization or frequency percentage.';
+            if (label === 'Thermal speed limit') metric.title = 'Reported by pmset when the host exposes a CPU speed limit.';
             if (label.startsWith('Memory')) metric.title = 'Memory estimates are not macOS Activity Monitor totals.';
         }
         for (const disk of h.disks || []) {
