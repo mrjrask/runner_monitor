@@ -7,6 +7,7 @@
     style.textContent = '.extension{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:12px}.extension h2{margin-bottom:8px}.controls{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;align-items:center}.controls button:disabled{opacity:.45;cursor:not-allowed}.plot{margin-top:8px}.plot svg{width:100%;height:92px;display:block;background:var(--bg);border-radius:6px}.plot small{display:block;margin:4px 0}.range{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.selected{border-color:var(--blue)}.data-table{width:100%;border-collapse:collapse;table-layout:auto}.data-table td,.data-table th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.data-table th{font-size:11px;color:var(--muted);position:sticky;top:0;background:var(--panel)}.table-wrap{overflow:auto}.extension .table-wrap{max-height:320px}.alerts{max-height:220px;overflow:auto}.queue-list{max-height:280px;overflow:auto}.notice{margin:6px 0;color:var(--yellow)}.history-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}.extension p{margin:6px 0}.plot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px}.plot-grid .plot{min-width:0}';
     style.textContent += '.guard-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.guard-header[data-paused=true]{border-color:var(--yellow)}.guard-header[data-paused=true] .guard-state{color:var(--yellow)}.guard-header[data-paused=false] .guard-state{color:var(--green)}.guard-header .guard-detail{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}.guard-header .guard-feedback{flex-basis:100%;margin:0}.guard-header button{white-space:nowrap}';
     style.textContent += '@media(max-width:600px){.extension{padding:10px}.controls button,.range button{min-height:44px}.extension .controls{gap:8px}.extension .queue-list,.extension .alerts{max-height:none}.data-table{min-width:480px}.extension .table-wrap{max-height:360px}.plot-grid{grid-template-columns:minmax(0,1fr)}.guard-header{padding:10px}.guard-header button{min-height:44px}.guard-header .guard-detail{flex-basis:100%}}';
+    style.textContent += '.mobile-job-history{display:none}@media(max-width:600px){#view-jobs .job-history-table{display:none}#view-jobs .table-wrap{max-height:none;overflow:visible}.mobile-job-history{display:grid;gap:6px;min-width:0}.job-history-card{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:10px;min-width:0;overflow-wrap:anywhere}.job-history-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.job-history-heading strong{font-size:14px;min-width:0;overflow-wrap:anywhere}.job-history-heading .status{font-size:12px;white-space:normal}.job-history-name{font-size:13px;margin-top:4px;overflow-wrap:anywhere}.job-history-meta{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:6px;font-variant-numeric:tabular-nums}.job-history-meta small{font-size:12px}.job-history-runner{display:block;margin-top:5px;overflow-wrap:anywhere}.job-history-more{min-height:44px;width:100%}}';
     document.head.append(style);
     const el = (tag, text, cls) => {
         const x = document.createElement(tag);
@@ -278,6 +279,7 @@
     const notice = el('div', '', 'notice');
     notice.setAttribute('role','status');
     tabs.before(notice);
+    let mobileJobLimit = 20;
     let hours = 24, lastHistory = 0, fetching = false, latest = {runners: []}, report = null, pending = false;
     const fmtTime = t => t ? new Date(t * 1000).toLocaleString() : '—';
     const dur = s => s == null || !Number.isFinite(s) ? '—' : Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
@@ -392,7 +394,7 @@
         }
         append(statsList, 'p', 'Based on locally observed completion logs, not all GitHub runs. The average includes only jobs with known durations.', 'muted');
         historyList.replaceChildren();
-        const jobTable = append(historyList, 'table', undefined, 'data-table');
+        const jobTable = append(historyList, 'table', undefined, 'data-table job-history-table');
         const jobHead = append(append(jobTable, 'thead'), 'tr');
         for (const label of ['Project', 'Job', 'Runner', 'Result', 'Completed', 'Duration']) append(jobHead, 'th', label);
         const jobBody = append(jobTable, 'tbody');
@@ -402,6 +404,26 @@
             for (const val of [j.project, j.name, runner ? (runner.display_name || runner.name) + ' · ' + runner.host : j.runner]) append(tr, 'td', val);
             append(append(tr,'td'),'span',j.result,'status '+j.result);
             append(tr,'td',fmtTime(j.finished));append(tr,'td',dur(j.duration));
+        }
+        const mobile = append(historyList, 'div', undefined, 'mobile-job-history');
+        const jobs = report.jobs || [];
+        const visibleJobs = jobs.slice(0, mobileJobLimit);
+        const runnerById = new Map((latest.runners || []).map(r=>[r.id,r]));
+        for(const j of visibleJobs){
+            const card=append(mobile,'article',undefined,'job-history-card');
+            const heading=append(card,'div',undefined,'job-history-heading');
+            append(heading,'strong',j.project || 'Unknown project');
+            append(heading,'span',j.result || 'Unknown','status '+(j.result || 'Unknown'));
+            append(card,'div',j.name || 'Unknown job','job-history-name');
+            const meta=append(card,'div',undefined,'job-history-meta');
+            append(meta,'small',fmtTime(j.finished));
+            append(meta,'small',dur(j.duration));
+            const runner=runnerById.get(j.runner);
+            append(card,'small',runner ? (runner.display_name || runner.name)+' · '+runner.host : (j.runner || 'Unknown runner'),'job-history-runner');
+        }
+        if(jobs.length>mobileJobLimit){
+            const more=append(mobile,'button','Show more jobs ('+visibleJobs.length+' of '+jobs.length+')','job-history-more');
+            more.onclick=()=>{mobileJobLimit+=20;renderHistory();historyList.querySelector('.job-history-more')?.focus({preventScroll:true})};
         }
         if (!(report.jobs || []).length) append(historyList, 'p', 'No completed jobs in this time range.', 'muted');
         append(historyList, 'p', 'Up to 200 most recent observed jobs in the selected time range. Shared runner jobs may have an unknown project.', 'muted');
