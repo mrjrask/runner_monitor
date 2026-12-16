@@ -113,6 +113,19 @@ A sample is stored every 30 seconds per observed runner; 24-hour charts use five
 
 Availability changes are recorded in the dashboard, and optionally sent to macOS Notification Center (subject to OS notification permissions). Notifications do not require an open browser.
 
+## CPU temperature and thermal state
+
+On Apple Silicon, install the optional read-only sensor utility under the same user account as the monitor:
+
+```bash
+brew install macmon
+macmon pipe -s 1 -i 500
+```
+
+Runner Monitor automatically detects it and reads the average CPU sensor temperature from one JSON sample. No additional daemon, network endpoint, or sudo permission is needed. The older `osx-cpu-temp` utility remains a fallback. Because these utilities use hardware-specific interfaces, readings may be unavailable on unsupported machines or OS versions.
+
+The dashboard reports macOS thermal pressure using the native Foundation thermal state (Nominal, Fair, Serious, or Critical). It displays the legacy `pmset` CPU speed-limit percentage only when the operating system provides one. A normal thermal state does not imply a measured 100% speed limit; clock speeds can change for unrelated reasons.
+
 ## Runner controls
 
 Enable --manage only on a trusted local account. Actions are limited to discovered current-user actions.runner.* LaunchAgents. The UI asks for confirmation and the server rechecks the worker process and known GitHub busy status. It refuses stop/restart if a worker is active or process state is unavailable. There is an unavoidable race between that check and a newly assigned job; stop/restart only when you know the runner is idle and can tolerate an interruption. System daemons and remote runners are read-only. No arbitrary commands, runner registrations, GitHub mutations or job cancellation API are exposed.
@@ -166,7 +179,7 @@ The companion `ci_guard.py` is also vendored in participating private repositori
 
 The guard checks the checkout, internal home volume and runner temporary volume for at least 10 GiB free before starting the build. It keeps the checkout's allowlisted Git-ignored build directories between runs so Xcode and SwiftPM build incrementally. Before and after the guarded command it cleans them only when a build volume has less free space than `low_free_gib` (default 25 GiB), when they exceed `max_cache_gib` (default 20 GiB), when their size cannot be measured, or when `keep_build_caches` is `false` in `~/.config/runner-monitor/ci-policy.json`. Set `keep_build_caches` to `false` to return to a clean build on every run. Participating workflows must check out with `clean: false` (then `git clean -ffd`), because `actions/checkout`'s default `git clean -ffdx` would delete the caches first. It does not delete simulator devices, Xcode archives, global caches or personal files. Transient cleanup failures are retried four times with exponential backoff; persistent failures produce an explicit warning and are retried on the next build, without masking the test/build exit status. The mandatory storage preflight can still stop a job if cleanup cannot free enough space. Forced termination may leave artifacts until the next guarded job. Logs outside the allowlist are retained until the repository's normal checkout cleanup.
 
-The dashboard's **CI workload settings** allow an administrator using the local monitor with `--manage` to set a worker count (default four, capped at logical CPUs). The count is persisted in `~/.config/runner-monitor/ci-policy.json` and loaded after acquiring the build lock. Participating workflows pass it to pytest-xdist, SwiftPM and Xcode build parallelism. This is not OS-level CPU affinity and does not change a running job. Simulator tests may deliberately use serial execution to avoid clones. Host statistics are sampled every 15 seconds or later and include CPU, memory estimates, available space for runner volumes, uptime and available thermal readings. CPU temperature is shown as unavailable if no compatible unprivileged sensor is installed.
+The dashboard's **CI Build Configuration** shows the automatic N−1 policy, active worker count, shared build slot and lower guarded-command priority. Local administrators using `--manage` can expand **Advanced settings** to set a worker count (default and maximum: detected logical CPUs minus one, with a minimum of one). Legacy fixed worker settings are ignored on upgrade. A lower explicit `workers_override` is stored in `~/.config/runner-monitor/ci-policy.json`; saving the maximum clears the override and restores automatic mode. Guarded commands run with `nice -n 5` and their ordinary child processes inherit the lower scheduling priority. Runner listeners, unguarded steps and independently launched macOS services are not reprioritized. The count is loaded after acquiring the build lock. Participating workflows pass it to pytest-xdist, SwiftPM and Xcode build parallelism. This is not OS-level CPU affinity, does not guarantee an idle core, and does not change a running job. Simulator tests may deliberately use serial execution to avoid clones. Host statistics are sampled every 15 seconds or later and include CPU, memory estimates, available space for runner volumes, uptime and available thermal readings. CPU temperature is shown as unavailable if no compatible unprivileged sensor is installed.
 
 ## Register additional private runners
 

@@ -137,15 +137,21 @@ def require_space(root, minimum):
             raise RuntimeError(f"At least {minimum} GiB free required on {path}")
 
 
+def max_workers(cores=None):
+    """Leave one logical CPU's worth of build parallelism for the host."""
+    return max(1, (cores or os.cpu_count() or 1) - 1)
+
+
 def worker_count(path=None, cores=None):
-    cores = max(1, cores or os.cpu_count() or 1)
-    default = min(4, cores)
+    limit = max_workers(cores)
     try:
         data = json.loads((path or Path.home() / ".config/runner-monitor/ci-policy.json").read_text())
-        value = data.get("workers")
-        return min(value, cores) if type(value) is int and value >= 1 else default
+        # Ignore the legacy fixed worker count: upgraded installations default
+        # to automatic N-1 unless the user explicitly chooses a lower override.
+        value = data.get("workers_override")
+        return min(value, limit) if type(value) is int and value >= 1 else limit
     except (OSError, ValueError, AttributeError):
-        return default
+        return limit
 
 
 def configured_minimum(path=None):
@@ -332,7 +338,10 @@ def run_locked(root, command, minimum, wait, cleanup=True, lock_dir=None):
             # Child inherits the lock so abrupt termination of this wrapper
             # alone cannot permit a competing build while the child runs.
             workers = worker_count()
-            print(f"CI parallelism: {workers} workers (not a hard CPU affinity limit)", flush=True)
+            print(f"CI parallelism: {workers} workers (automatic N-1 maximum), niceness +5; not a hard CPU limit", flush=True)
+            # nice execs the guarded command; its ordinary descendants inherit
+            # the lower priority without suspending processes or changing the host.
+            command = ["/usr/bin/nice", "-n", "5", *command]
             env = {**os.environ, "CI_BUILD_WORKERS": str(workers),
                    "PYTEST_XDIST_AUTO_NUM_WORKERS": str(workers)}
             progress.update("Running checks")

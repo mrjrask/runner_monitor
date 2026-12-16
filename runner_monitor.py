@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
-from ci_guard import worker_count
+from ci_guard import max_workers, worker_count
 from storage_manager import Storage, DEFAULTS, save_policy, settings
 
 CONFIG_DIR = Path.home() / '.config/runner-monitor'
@@ -502,10 +502,11 @@ def local_snapshot(args):
 
 
 def save_workers(value, path=None, cores=None):
-    cores = max(1, cores or os.cpu_count() or 1)
-    if type(value) is not int or not 1 <= value <= cores:
-        raise ValueError(f'Workers must be an integer between 1 and {cores}')
-    save_policy(path or POLICY_FILE, {'workers': value})
+    limit = max_workers(cores)
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ValueError(f'Workers must be an integer between 1 and {limit}')
+    # Selecting the automatic maximum clears a previously saved lower override.
+    save_policy(path or POLICY_FILE, {'workers_override': value if value < limit else None})
     return value
 
 
@@ -550,7 +551,7 @@ class Monitor:
                                                       'manageable': bool(self.args.manage and self.gh),
                                                       'operation': dict(self.queue_operation)},
                                      'ci_policy': {'workers': worker_count(POLICY_FILE),
-                                                   'max_workers': os.cpu_count() or 1,
+                                                   'max_workers': max_workers(),
                                                    'manageable': self.args.manage}}
                 notices = self.history.record(runners)
                 if self.args.notify and platform.system() == 'Darwin':

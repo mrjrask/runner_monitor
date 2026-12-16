@@ -8,6 +8,7 @@
     style.textContent += '.guard-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.guard-header[data-paused=true]{border-color:var(--yellow)}.guard-header[data-paused=true] .guard-state{color:var(--yellow)}.guard-header[data-paused=false] .guard-state{color:var(--green)}.guard-header .guard-detail{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}.guard-header .guard-feedback{flex-basis:100%;margin:0}.guard-header button{white-space:nowrap}';
     style.textContent += '@media(max-width:600px){.extension{padding:10px}.controls button,.range button{min-height:44px}.extension .controls{gap:8px}.extension .queue-list,.extension .alerts{max-height:none}.data-table{min-width:480px}.extension .table-wrap{max-height:360px}.plot-grid{grid-template-columns:minmax(0,1fr)}.guard-header{padding:10px}.guard-header button{min-height:44px}.guard-header .guard-detail{flex-basis:100%}}';
     style.textContent += '.mobile-job-history{display:none}@media(max-width:600px){#view-jobs .job-history-table{display:none}#view-jobs .table-wrap{max-height:none;overflow:visible}.mobile-job-history{display:grid;gap:6px;min-width:0}.job-history-card{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:10px;min-width:0;overflow-wrap:anywhere}.job-history-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.job-history-heading strong{font-size:14px;min-width:0;overflow-wrap:anywhere}.job-history-heading .status{font-size:12px;white-space:normal}.job-history-name{font-size:13px;margin-top:4px;overflow-wrap:anywhere}.job-history-meta{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:6px;font-variant-numeric:tabular-nums}.job-history-meta small{font-size:12px}.job-history-runner{display:block;margin-top:5px;overflow-wrap:anywhere}.job-history-more{min-height:44px;width:100%}}';
+    style.textContent += '.ci-config{display:grid;gap:6px}.ci-config-row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0}.ci-config-row strong{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.ci-advanced{border-top:1px solid var(--line);margin-top:9px;padding-top:6px}.ci-advanced summary{cursor:pointer;color:var(--blue);padding:4px 0}.ci-advanced[hidden]{display:none}.ci-advanced .controls{margin-top:6px}@media(max-width:600px){.ci-advanced summary{min-height:44px;display:list-item;padding:13px 0}}';
     document.head.append(style);
     const el = (tag, text, cls) => {
         const x = document.createElement(tag);
@@ -27,16 +28,29 @@
     };
     const hardware = section('Host resources', overview);
     const hardwareList = append(hardware, 'div', undefined, 'host-metrics');
-    const policy = section('CI workload settings', overview);
-    const policyText = append(policy, 'p', 'One shared build slot. Changes apply to future jobs.', 'subtle');
-    const policyRow = append(policy, 'div', undefined, 'controls');
+    const policy = section('CI Build Configuration', overview);
+    policy.id = 'ci-build-configuration';
+    const policySummary = append(policy, 'div', undefined, 'ci-config');
+    const policyValues = {};
+    for (const label of ['Scheduling', 'Build workers', 'Concurrent guarded builds', 'Process priority']) {
+        const row = append(policySummary, 'div', undefined, 'ci-config-row');
+        append(row, 'span', label, 'muted');
+        policyValues[label] = append(row, 'strong', '—');
+    }
+    append(policy, 'p', 'Guarded builds only; not a hard CPU limit.', 'subtle');
+    const advanced = append(policy, 'details', undefined, 'ci-advanced');
+    advanced.hidden = true;
+    append(advanced, 'summary', 'Advanced settings');
+    const policyText = append(advanced, 'p', '', 'subtle');
+    const policyRow = append(advanced, 'div', undefined, 'controls');
     const workerLabel = append(policyRow, 'label', 'Parallel test/build workers ');
     const workerInput = append(workerLabel, 'input');
     workerInput.type = 'number'; workerInput.min = '1'; workerInput.step = '1';
     workerInput.style.cssText = 'width:4.5em;margin:0 4px;padding:5px';
     workerInput.setAttribute('aria-label','Parallel test/build workers');
     const workerSave = append(policyRow, 'button', 'Save workers');
-    const policyNotice = append(policy, 'p', '', 'muted');
+    const policyNotice = append(advanced, 'p', '', 'muted');
+    policyNotice.setAttribute('role','status');
     let policyDirty = false, policySaving = false;
     workerInput.oninput = () => {policyDirty = true;};
     workerSave.onclick = async () => {
@@ -67,8 +81,25 @@
             policySaving = false;
             workerInput.disabled = !latest.ci_policy?.manageable;
             workerSave.disabled = !latest.ci_policy?.manageable;
+            renderPolicy(latest);
         }
     };
+    function renderPolicy(data) {
+        const p = data.ci_policy;
+        if (!p) return;
+        const auto = p.workers === p.max_workers;
+        policyValues['Scheduling'].textContent = auto ? 'Automatic N−1' : 'Manual override';
+        policyValues['Build workers'].textContent = p.workers + ' of ' + (data.cores ?? p.max_workers) + (auto ? '' : ' · max ' + p.max_workers);
+        policyValues['Concurrent guarded builds'].textContent = '1';
+        policyValues['Process priority'].textContent = 'Reduced (+5 nice)';
+        advanced.hidden = !p.manageable;
+        if (!p.manageable) advanced.open = false;
+        workerInput.max = p.max_workers;
+        if (!policyDirty && !policySaving) workerInput.value = p.workers;
+        workerInput.disabled = !p.manageable || policySaving;
+        workerSave.disabled = !p.manageable || policySaving;
+        policyText.textContent = 'Save ' + p.max_workers + ' to restore automatic N−1; choose fewer workers if needed. Changes apply to future guarded builds.';
+    }
     function renderHardware(data) {
         const h = data.host_metrics || {};
         hardwareList.replaceChildren();
@@ -78,13 +109,16 @@
             ['Memory (estimate)', h.memory_used_gib == null || h.memory_total_gib == null ? '—' : h.memory_used_gib + ' / ' + h.memory_total_gib + ' GiB'],
             ['Memory free indicator', value(h.memory_free_percent, '%')],
             ['CPU temperature', value(h.temperature_c, ' °C')],
-            ['Thermal speed limit', value(h.thermal_speed_limit_percent, '%')],
+            ['Thermal state', h.thermal_state || 'Unavailable'],
+            ...(h.thermal_speed_limit_percent == null ? [] : [['Thermal speed limit', value(h.thermal_speed_limit_percent, '%')]]),
             ['Uptime', h.uptime_seconds == null ? '—' : Math.floor(h.uptime_seconds/86400) + 'd ' + Math.floor(h.uptime_seconds%86400/3600) + 'h']
         ];
         for (const [label, val] of items) {
             const metric = append(hardwareList, 'div', undefined, 'host-metric');
-            append(metric, 'small', label); append(metric, 'strong', val);
-            if (label === 'CPU temperature') metric.title = 'Requires a supported read-only sensor utility.';
+            append(metric, 'small', label); append(metric, 'strong', val, label === 'Thermal state' && val === 'Critical' ? 'Failed' : label === 'Thermal state' && ['Fair','Serious'].includes(val) ? 'Unknown' : '');
+            if (label === 'CPU temperature') metric.title = h.temperature_source || (h.temperature_c == null ? 'Install macmon on Apple Silicon for optional CPU temperature readings.' : 'Reported CPU sensor temperature.');
+            if (label === 'Thermal state') metric.title = 'macOS-reported thermal pressure, not a CPU utilization or frequency percentage.';
+            if (label === 'Thermal speed limit') metric.title = 'Reported by pmset when the host exposes a CPU speed limit.';
             if (label.startsWith('Memory')) metric.title = 'Memory estimates are not macOS Activity Monitor totals.';
         }
         for (const disk of h.disks || []) {
@@ -96,14 +130,7 @@
             const metric=append(hardwareList,'div',undefined,'host-metric disk');
             append(metric,'small','Disk free'); append(metric,'strong','Unavailable');
         }
-        const p = data.ci_policy;
-        if (p) {
-            workerInput.max = p.max_workers;
-            if (!policyDirty && !policySaving) workerInput.value = p.workers;
-            workerInput.disabled = !p.manageable || policySaving;
-            workerSave.disabled = !p.manageable || policySaving;
-            policyText.textContent = 'One build slot · 1–' + p.max_workers + ' workers · applies to future guarded builds, not a hard CPU limit.';
-        }
+        renderPolicy(data);
     }
     const storage = section('Runner storage management');
     const storageSummary = append(storage,'p','Collecting storage inventory…','muted');
