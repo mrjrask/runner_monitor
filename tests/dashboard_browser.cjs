@@ -29,8 +29,8 @@ const {chromium} = require('playwright');
                 memory_free_percent:48,temperature_c:48.8,temperature_source:'macmon (CPU sensor average)',thermal_state:'Nominal',thermal_speed_limit_percent:null,
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
             ci_policy:{workers:14,max_workers:14,manageable:true},queue_policy:{paused:false,manageable:true}};
-        const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
-            aggregate:[{stamp:now-90,cpu:72.4,ram:810,active:1}],stats:[{scope:'owner/test',completed:10,success:8,average_seconds:60,timed_jobs:10}],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
+        const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0,count:5}]])),
+            aggregate:[{stamp:now-3600,cpu:36.2,ram:400,active:0.5,count:8},{stamp:now-90,cpu:72.4,ram:810,active:1,count:3}],stats:[{scope:'owner/test',completed:10,success:8,average_seconds:60,timed_jobs:10}],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
         let saved=null,historyHours=null,controlRequest=null,queueRequests=[];
         await page.route('**/api/queue',route=>{
             assert.equal(route.request().method(),'POST');
@@ -103,6 +103,29 @@ const {chromium} = require('playwright');
         await page.locator('#view-charts svg').first().waitFor();
         assert.equal(await page.getByLabel('Chart runner').inputValue(),'__all__');
         assert.match(await page.locator('#view-charts').innerText(),/Average concurrent active runners/);
+        const aggregateChart=page.locator('#view-charts svg').first();
+        const readout=page.locator('#workload-readout-cpu');
+        await aggregateChart.scrollIntoViewIfNeeded();
+        const point=await aggregateChart.evaluate(svg=>{
+            const x=parseFloat(svg.querySelector('polyline').getAttribute('points'));
+            const rect=svg.getBoundingClientRect();
+            return {x:rect.width*(x+1)/600,y:rect.height/2};
+        });
+        await aggregateChart.hover({position:point});
+        await readout.waitFor({state:'visible'});
+        assert.match(await readout.innerText(),/Total CPU: 36.2%/);
+        assert.match(await readout.innerText(),/Total memory: 400 MB RSS/);
+        assert.match(await readout.innerText(),/8 observed time slots/);
+        const box=await aggregateChart.boundingBox();
+        await aggregateChart.hover({position:{x:box.width/2,y:box.height/2}});
+        assert.match(await readout.innerText(),/No recorded samples/);
+        await aggregateChart.focus();
+        await aggregateChart.press('End');
+        assert.match(await readout.innerText(),/72.4%/);
+        await aggregateChart.press('ArrowLeft');
+        assert.match(await readout.innerText(),/36.2%/);
+        await aggregateChart.press('Escape');
+        assert.equal(await readout.isVisible(),false);
         await page.getByRole('button',{name:'2 years',exact:true}).click();
         await page.waitForFunction(()=>document.querySelector('#view-charts svg')?.getAttribute('aria-label')?.includes('17520 hours'));
         assert.equal(historyHours,'17520');
@@ -113,6 +136,19 @@ const {chromium} = require('playwright');
         await page.getByLabel('Chart runner').selectOption('r6');
         await page.locator('#view-charts svg').first().waitFor();
         assert.equal(await page.locator('#view-charts svg').count(),3);
+        const individual=page.locator('#view-charts svg').first();
+        await individual.focus();
+        await individual.press('End');
+        assert.match(await readout.innerText(),/5 recorded samples/);
+        assert.match(await readout.innerText(),/Active samples: 0%/);
+        await individual.press('Escape');
+        await page.setViewportSize({width:390,height:844});
+        const touch=await individual.evaluate(svg=>{const r=svg.getBoundingClientRect();return {clientX:r.right,clientY:r.top+r.height/2,pointerType:'touch'};});
+        await individual.dispatchEvent('pointerdown',touch);
+        await readout.waitFor({state:'visible'});
+        assert.match(await readout.innerText(),/5 recorded samples/);
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+2));
+        await page.setViewportSize({width:1440,height:900});
         await page.getByRole('button',{name:'7 days',exact:true}).click();
         await page.waitForFunction(()=>document.querySelector('#view-charts svg'));
         assert.equal(historyHours,'168');
