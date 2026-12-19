@@ -30,7 +30,7 @@ const {chromium} = require('playwright');
                 uptime_seconds:263381,disks:[{path:'/Users/test',free_gib:30,total_gib:460.4}]},
             ci_policy:{workers:14,max_workers:14,manageable:true},queue_policy:{paused:false,manageable:true}};
         const report={series:Object.fromEntries(runners.map(r=>[r.id,[{stamp:now-90,cpu:r.cpu,ram:r.ram,active:0}]])),
-            stats:[],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
+            aggregate:[{stamp:now-90,cpu:72.4,ram:810,active:1}],stats:[{scope:'owner/test',completed:10,success:8,average_seconds:60,timed_jobs:10}],jobs:runners.map(r=>({runner:r.id,...r.history[0]})),alerts:[]};
         let saved=null,historyHours=null,controlRequest=null,queueRequests=[];
         await page.route('**/api/queue',route=>{
             assert.equal(route.request().method(),'POST');
@@ -45,7 +45,7 @@ const {chromium} = require('playwright');
         await page.route('**/api/status',route=>route.fulfill({json:snapshot}));
         await page.route('**/api/history?*',route=>{
             historyHours=new URL(route.request().url()).searchParams.get('hours');
-            return route.fulfill({json:report});
+            return route.fulfill({json:{...report,hours:Number(historyHours),step:historyHours==='17520'?86400:historyHours==='168'?1800:300}});
         });
         await page.route('**/api/ci-policy',route=>{
             assert.equal(route.request().method(),'POST');
@@ -100,6 +100,16 @@ const {chromium} = require('playwright');
         assert.match(await page.locator('#runners').innerText(),/mrjrask\/apex/);
         await page.getByLabel('Filter runners').selectOption('all');
         await page.getByRole('button',{name:'Workload charts'}).click();
+        await page.locator('#view-charts svg').first().waitFor();
+        assert.equal(await page.getByLabel('Chart runner').inputValue(),'__all__');
+        assert.match(await page.locator('#view-charts').innerText(),/Average concurrent active runners/);
+        await page.getByRole('button',{name:'2 years',exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector('#view-charts svg')?.getAttribute('aria-label')?.includes('17520 hours'));
+        assert.equal(historyHours,'17520');
+        await page.getByRole('button',{name:'Statistics',exact:true}).click();
+        assert.match(await page.locator('#view-stats').innerText(),/80.0%/);
+        await page.getByRole('button',{name:'Workload charts'}).click();
+        assert.equal(await page.getByLabel('Chart runner').inputValue(),'__all__');
         await page.getByLabel('Chart runner').selectOption('r6');
         await page.locator('#view-charts svg').first().waitFor();
         assert.equal(await page.locator('#view-charts svg').count(),3);

@@ -7,7 +7,7 @@ A local-first GitHub Actions self-hosted runner dashboard for macOS, with read-o
 - Automatic discovery of configured runners, macOS LaunchAgents/LaunchDaemons and common runner directories; additional roots supported.
 - Active, listening, stopped and unknown process states; current job, elapsed time, recent completions, CPU (% of one core), RSS and descendant process count.
 - Optional GitHub CLI integration: GitHub-reported online/busy state, repository-wide queued workflow counts, up to 30 queued runs with links and wait ages.
-- Persistent SQLite history: 24-hour and seven-day CPU, memory and sampled utilization charts; per-repository success rates and mean job duration; availability transition history.
+- Persistent SQLite history: CPU, memory and sampled utilization charts from 24 hours to two years, including aggregate workload; per-repository success rates and mean job duration; availability transition history.
 - Optional macOS Notification Center alerts for observed runner availability changes.
 - Read-only remote snapshots over authenticated SSH, with host connectivity and last successful update time.
 - Optional start, stop and restart controls for the current user's standard macOS Actions LaunchAgents.
@@ -109,7 +109,7 @@ Remote runner controls are intentionally not supported: only monitoring. Remote 
 
 ## History and job statistics
 
-A sample is stored every 30 seconds per observed runner; 24-hour charts use five-minute bins and seven-day charts use 30-minute bins. Gaps indicate missing measurements. Active percentage is the fraction of recorded samples with a worker, not an exact wall-clock utilization measurement. Samples expire after eight days; observed jobs and alerts after 90 days. Log-derived job history is deduplicated; older jobs that were never observed are not backfilled from GitHub. Success rate is successful completions divided by observed completions; mean duration includes only completions with a matched start. CPU values may exceed 100% because they sum process percentages. Linux ps CPU is a process-lifetime average, not an instantaneous measurement. RSS includes shared pages and is not unique physical memory.
+A sample is stored every 30 seconds per observed runner. Complete half-hours older than two days are compacted transactionally into weighted sums and counts; existing samples are migrated without discarding their recorded averages. Samples, observed jobs and alerts are retained for up to 730 days. Select 24 hours, 7, 30, 90 or 180 days, 1 year (365 days), or 2 years (730 days). Charts use progressively coarser bins from five minutes to a day. Select All runners (aggregate) to see summed CPU and RSS and the average count of active runners at observed timestamps. Individual runner active percentage is the fraction of recorded samples with a worker, not exact wall-clock utilization. Gaps indicate missing measurements; aggregate totals can be partial when a runner is unobserved. History previously deleted under the old retention policy cannot be restored. Log-derived job history is deduplicated; older jobs that were never observed are not backfilled from GitHub. Success rate is successful completions divided by observed completions; mean duration includes only completions with a matched start. CPU values may exceed 100% because they sum process percentages. Linux ps CPU is a process-lifetime average, not an instantaneous measurement. RSS includes shared pages and is not unique physical memory.
 
 Availability changes are recorded in the dashboard, and optionally sent to macOS Notification Center (subject to OS notification permissions). Notifications do not require an open browser.
 
@@ -209,7 +209,7 @@ The same dashboard URL automatically switches to a touch-friendly card layout at
 
 The overview shows host health, runner totals and the persistent CI worker setting. The runner table presents one row per registration, with local and GitHub status, active job, CPU (percent of one core), RSS, repository queue and most recent observed result. Active runners and failures are prioritized by default; search, status filters and sorting remain selected during refresh.
 
-Choose **View** on a runner to open its identity, management controls and recent service-log history. Choose **Close** or **Hide** to collapse it. The lower tabs switch between completed jobs, statistics, per-runner charts, queue details, alerts and remote hosts. Historical views share a 24-hour/7-day range selector. The dashboard continues to poll the local read-only APIs and uses the existing authenticated management endpoints; no runner service configuration is changed by the redesign.
+Choose **View** on a runner to open its identity, management controls and recent service-log history. Choose **Close** or **Hide** to collapse it. The lower tabs switch between completed jobs, statistics, per-runner charts, queue details, alerts and remote hosts. Historical views share a range selector from 24 hours to two years. The dashboard continues to poll the local read-only APIs and uses the existing authenticated management endpoints; no runner service configuration is changed by the redesign.
 
 
 ## Storage management and runner service controls

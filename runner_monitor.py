@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
-from monitor_features import History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
+from monitor_features import HISTORY_RANGES, History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
 from ci_guard import max_workers, worker_count
 from storage_manager import Storage, DEFAULTS, save_policy, settings
@@ -1067,7 +1067,8 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
             elif path.path == '/api/storage':
                 self.respond(monitor.storage.get())
             elif path.path == '/api/history':
-                hours = 168 if parse_qs(path.query).get('hours') == ['168'] else 24
+                requested = parse_qs(path.query).get('hours', ['24'])
+                hours = next((h for h in HISTORY_RANGES if requested == [str(h)]), 24)
                 self.respond(monitor.history.report(hours))
             else:
                 self.send_error(404)
