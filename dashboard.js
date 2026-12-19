@@ -9,6 +9,7 @@
     style.textContent += '@media(max-width:600px){.extension{padding:10px}.controls button,.range button{min-height:44px}.extension .controls{gap:8px}.extension .queue-list,.extension .alerts{max-height:none}.data-table{min-width:480px}.extension .table-wrap{max-height:360px}.plot-grid{grid-template-columns:minmax(0,1fr)}.guard-header{padding:10px}.guard-header button{min-height:44px}.guard-header .guard-detail{flex-basis:100%}}';
     style.textContent += '.mobile-job-history{display:none}@media(max-width:600px){#view-jobs .job-history-table{display:none}#view-jobs .table-wrap{max-height:none;overflow:visible}.mobile-job-history{display:grid;gap:6px;min-width:0}.job-history-card{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:10px;min-width:0;overflow-wrap:anywhere}.job-history-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.job-history-heading strong{font-size:14px;min-width:0;overflow-wrap:anywhere}.job-history-heading .status{font-size:12px;white-space:normal}.job-history-name{font-size:13px;margin-top:4px;overflow-wrap:anywhere}.job-history-meta{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:6px;font-variant-numeric:tabular-nums}.job-history-meta small{font-size:12px}.job-history-runner{display:block;margin-top:5px;overflow-wrap:anywhere}.job-history-more{min-height:44px;width:100%}}';
     style.textContent += '.ci-config{display:grid;gap:6px}.ci-config-row{display:flex;justify-content:space-between;align-items:baseline;gap:8px;min-width:0}.ci-config-row strong{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.ci-advanced{border-top:1px solid var(--line);margin-top:9px;padding-top:6px}.ci-advanced summary{cursor:pointer;color:var(--blue);padding:4px 0}.ci-advanced[hidden]{display:none}.ci-advanced .controls{margin-top:6px}@media(max-width:600px){.ci-advanced summary{min-height:44px;display:list-item;padding:13px 0}}';
+    style.textContent += '.plot-canvas{position:relative;min-width:0}.plot-canvas svg[tabindex]{cursor:crosshair;touch-action:pan-y}.plot-canvas svg:focus-visible{outline:2px solid var(--blue);outline-offset:2px}.plot-readout{position:absolute;z-index:3;top:4px;max-width:100%;width:max-content;padding:8px 10px;background:var(--panel);border:1px solid var(--line);border-radius:7px;box-shadow:0 2px 8px #0008;pointer-events:none;font-size:12px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.plot-readout[hidden]{display:none}.plot-readout strong,.plot-readout span{display:block}.plot-readout .muted{font-size:11px}.plot-readout .plot-selected{color:var(--blue);font-weight:650}.plot-marker{pointer-events:none}';
     document.head.append(style);
     const el = (tag, text, cls) => {
         const x = document.createElement(tag);
@@ -302,7 +303,7 @@
     const chartRunner = append(chartLabel, 'select');
     chartRunner.setAttribute('aria-label','Chart runner');
     const plotList = append(historical, 'div');
-    chartRunner.onchange = () => renderHistory();
+    chartRunner.onchange = () => {activeProbe?.hide();renderHistory()};
     const stats = section('Repository job statistics');
     const statsSummary = append(stats, 'div', undefined, 'host-metrics');
     const statsList = append(stats, 'div', undefined, 'table-wrap');
@@ -345,7 +346,11 @@
     }
     history.insertBefore(range,history.children[1]||null);
 
-    function chart(parent, points, metric, color, label, max, chartHours=hours) {
+    let activeProbe = null;
+    document.addEventListener('pointerdown', event=>{
+        if(activeProbe && !activeProbe.canvas.contains(event.target)) activeProbe.hide();
+    });
+    function chart(parent, points, metric, color, label, max, chartHours=hours, detail=null) {
         const wrap = append(parent, 'div', undefined, 'plot');
         append(wrap, 'small', label + ' · scale 0–' + max);
         const ns = 'http://www.w3.org/2000/svg';
@@ -354,11 +359,15 @@
         svg.setAttribute('preserveAspectRatio', 'none');
         svg.setAttribute('role', 'img');
         svg.setAttribute('aria-label', label + ' over ' + chartHours + ' hours');
-        wrap.append(svg);
+        const canvas = append(wrap, 'div', undefined, 'plot-canvas');
+        canvas.append(svg);
         const end = Date.now() / 1000;
         const start = end - chartHours * 3600;
         const gap = (chartHours === hours ? report?.step : null) || (chartHours === 24 ? 300 : 1800);
         let segment = [], last = null;
+        const plotted = [];
+        const xFor = stamp => Math.max(0, Math.min(600, (stamp - start) / (end - start) * 600));
+        const yFor = value => 105 - Math.max(0, Math.min(100, value / max * 100));
         const flush = () => {
             if (!segment.length) return;
             const line = document.createElementNS(ns, 'polyline');
@@ -379,12 +388,91 @@
         for (const p of points) {
             if (p.stamp < start - gap || p.stamp > end || !Number.isFinite(p[metric])) continue;
             if (last !== null && p.stamp - last > gap * 1.5) flush();
-            const x = Math.max(0, Math.min(600, (p.stamp - start) / (end - start) * 600));
-            const y = 105 - Math.max(0, Math.min(100, p[metric] / max * 100));
+            const x = xFor(p.stamp);
+            const y = yFor(p[metric]);
+            plotted.push(p);
             segment.push(x.toFixed(1) + ',' + y.toFixed(1));
             last = p.stamp;
         }
         flush();
+        if(detail && plotted.length) {
+            const tooltip = append(canvas,'div',undefined,'plot-readout');
+            tooltip.hidden=true;
+            tooltip.id='workload-readout-'+metric;
+            tooltip.setAttribute('role','status');
+            tooltip.setAttribute('aria-live','polite');
+            svg.setAttribute('tabindex','0');
+            svg.setAttribute('aria-describedby',tooltip.id);
+            const marker = document.createElementNS(ns,'g');
+            marker.setAttribute('class','plot-marker');
+            marker.setAttribute('visibility','hidden');
+            const crosshair=document.createElementNS(ns,'line');
+            crosshair.setAttribute('y1','0');crosshair.setAttribute('y2','110');
+            crosshair.setAttribute('stroke','var(--muted)');
+            crosshair.setAttribute('stroke-dasharray','3 3');
+            crosshair.setAttribute('vector-effect','non-scaling-stroke');
+            const dot=document.createElementNS(ns,'circle');
+            dot.setAttribute('r','4');dot.setAttribute('fill',color);
+            dot.setAttribute('stroke','var(--bg)');dot.setAttribute('stroke-width','1');
+            dot.setAttribute('vector-effect','non-scaling-stroke');
+            marker.append(crosshair,dot);svg.append(marker);
+            let index=-1, displayed=null;
+            const number=v=>Number.isFinite(v)?v.toLocaleString(undefined,{maximumFractionDigits:1}):'Unavailable';
+            const hide=()=>{
+                tooltip.hidden=true;marker.setAttribute('visibility','hidden');displayed=null;
+                if(activeProbe?.canvas===canvas) activeProbe=null;
+            };
+            const show=(p,target)=>{
+                if(activeProbe?.canvas!==canvas){activeProbe?.hide();activeProbe={canvas,hide};}
+                const x=xFor(p?.stamp ?? target);
+                crosshair.setAttribute('x1',x);crosshair.setAttribute('x2',x);
+                marker.setAttribute('visibility','visible');
+                dot.setAttribute('visibility',p?'visible':'hidden');
+                if(p){dot.setAttribute('cx',x);dot.setAttribute('cy',yFor(p[metric]));index=plotted.indexOf(p);}
+                const key=p?p.stamp:'gap:'+Math.floor(target/gap);
+                if(displayed!==key){
+                    displayed=key;tooltip.replaceChildren();
+                    if(p){
+                        append(tooltip,'strong',fmtTime(p.stamp)+' – '+fmtTime(Math.min(end,p.stamp+gap)));
+                        const values=[['cpu',detail.aggregate?'Total CPU':'CPU',number(p.cpu)+'% of one core'],
+                                      ['ram',detail.aggregate?'Total memory':'Memory',number(p.ram)+' MB RSS'],
+                                      ['active',detail.aggregate?'Avg. active runners':'Active samples',number(p.active)+(detail.aggregate?'':'%')]];
+                        for(const [key,label,value] of values) append(tooltip,'span',label+': '+value,key===metric?'plot-selected':undefined);
+                        if(Number.isFinite(p.count)) append(tooltip,'span',number(p.count)+(detail.aggregate?' observed time slots':' recorded samples'),'muted');
+                    }else{
+                        append(tooltip,'strong',fmtTime(target));
+                        append(tooltip,'span','No recorded samples at this time','muted');
+                    }
+                }
+                tooltip.hidden=false;
+                const width=canvas.clientWidth, at=x/600*width, tw=tooltip.offsetWidth;
+                const left=at+tw+10<=width?at+10:at-tw-10;
+                tooltip.style.left=Math.max(0,Math.min(width-tw,left))+'px';
+            };
+            const inspect=event=>{
+                const rect=svg.getBoundingClientRect();
+                if(!rect.width)return;
+                const target=start+Math.max(0,Math.min(1,(event.clientX-rect.left)/rect.width))*(end-start);
+                // A bin represents its own time interval, not neighbouring gaps.
+                const p=plotted.find(p=>target>=p.stamp && target<p.stamp+gap);
+                show(p,target);
+            };
+            svg.addEventListener('pointermove',event=>{if(event.pointerType!=='touch')inspect(event)});
+            svg.addEventListener('pointerdown',inspect);
+            svg.addEventListener('pointerleave',event=>{if(event.pointerType!=='touch')hide()});
+            svg.addEventListener('pointercancel',hide);
+            svg.addEventListener('focus',()=>{if(tooltip.hidden)show(plotted.at(-1),plotted.at(-1).stamp)});
+            svg.addEventListener('blur',hide);
+            svg.addEventListener('keydown',event=>{
+                if(event.key==='Escape'){hide();return;}
+                if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+                event.preventDefault();
+                if(event.key==='Home')index=0;
+                else if(event.key==='End')index=plotted.length-1;
+                else index=Math.max(0,Math.min(plotted.length-1,index+(event.key==='ArrowLeft'?-1:1)));
+                show(plotted[index],plotted[index].stamp);
+            });
+        }
         const labels = append(wrap, 'div', undefined, 'line');
         append(labels, 'small', fmtTime(start));
         append(labels, 'small', 'Now');
@@ -408,6 +496,10 @@
             }
             chartRunner.value=ids.includes(previous)?previous:'__all__';
         }
+        // Do not destroy a chart while a user is actively inspecting it.
+        // Changing runner/range dismisses the inspection; polling refreshes it afterwards.
+        if(previous!==chartRunner.value) activeProbe?.hide();
+        if(!activeProbe || !plotList.contains(activeProbe.canvas)) {
         plotList.replaceChildren();
         const all = chartRunner.value==='__all__';
         const r = catalog.get(chartRunner.value);
@@ -415,11 +507,13 @@
         if(!points.length) append(plotList,'p','No observed workload samples in this time range.','muted');
         else {
             const grid = append(plotList,'div',undefined,'plot-grid');
-            chart(grid, points, 'cpu', '#70aafa', all?'Total CPU (% of one core)':'CPU (% of one core)', Math.max(100, all?0:(r?.cores||1)*100, ...points.map(p => p.cpu)));
-            chart(grid, points, 'ram', '#49d59a', all?'Total memory (MB RSS)':'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100));
-            chart(grid, points, 'active', '#f2c36a', all?'Average concurrent active runners':'Active samples (%)', all?Math.max(1,Math.ceil(Math.max(...points.map(p=>p.active)))):100);
+            chart(grid, points, 'cpu', '#70aafa', all?'Total CPU (% of one core)':'CPU (% of one core)', Math.max(100, all?0:(r?.cores||1)*100, ...points.map(p => p.cpu)), hours, {aggregate:all});
+            chart(grid, points, 'ram', '#49d59a', all?'Total memory (MB RSS)':'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100), hours, {aggregate:all});
+            chart(grid, points, 'active', '#f2c36a', all?'Average concurrent active runners':'Active samples (%)', all?Math.max(1,Math.ceil(Math.max(...points.map(p=>p.active)))):100, hours, {aggregate:all});
         }
+        if(points.length) append(plotList,'p','Hover or tap a chart for details; use arrow keys when a chart has keyboard focus.','subtle');
         append(plotList,'p',all?'Totals cover observed runners, including historical runners; missing observations are not treated as zero. RSS may count shared memory.':'Gaps indicate missing observations.','subtle');
+        }
         statsSummary.replaceChildren();
         const totals=(report.stats||[]).reduce((t,row)=>({
             completed:t.completed+row.completed, success:t.success+row.success,
@@ -499,6 +593,7 @@
         }
     }
     function setRange(value) {
+        activeProbe?.hide();
         hours = value; report = null; mobileJobLimit=20;
         statsSummary.replaceChildren();
         for(const panel of [plotList,statsList,historyList,alertList]) panel.replaceChildren(el('p', 'Loading history…'));
