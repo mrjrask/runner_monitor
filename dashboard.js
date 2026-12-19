@@ -289,8 +289,14 @@
     guardToggle.onclick=()=>queueAction(latest.queue_policy?.paused?'resume':'pause');
     const historical = section('Historical workload');
     const range = append(historical, 'div', undefined, 'range');
-    const day = append(range, 'button', '24 hours', 'selected');
-    const week = append(range, 'button', '7 days');
+    const ranges = [[24,'24 hours'],[168,'7 days'],[720,'30 days'],[2160,'90 days'],[4320,'180 days'],[8760,'1 year'],[17520,'2 years']];
+    const rangeButtons = new Map();
+    for(const [value,label] of ranges) {
+        const button=append(range,'button',label,value===24?'selected':undefined);
+        button.setAttribute('aria-pressed',String(value===24));
+        button.onclick=()=>setRange(value);
+        rangeButtons.set(value,button);
+    }
     const chartLabel = append(historical, 'label', 'Runner ');
     chartLabel.className='history-controls';
     const chartRunner = append(chartLabel, 'select');
@@ -298,6 +304,7 @@
     const plotList = append(historical, 'div');
     chartRunner.onchange = () => renderHistory();
     const stats = section('Repository job statistics');
+    const statsSummary = append(stats, 'div', undefined, 'host-metrics');
     const statsList = append(stats, 'div', undefined, 'table-wrap');
     const history = section('Completed job history');
     const historyList = append(history, 'div', undefined, 'table-wrap');
@@ -350,7 +357,7 @@
         wrap.append(svg);
         const end = Date.now() / 1000;
         const start = end - chartHours * 3600;
-        const gap = chartHours === 24 ? 300 : 1800;
+        const gap = (chartHours === hours ? report?.step : null) || (chartHours === 24 ? 300 : 1800);
         let segment = [], last = null;
         const flush = () => {
             if (!segment.length) return;
@@ -385,30 +392,42 @@
 
     function renderHistory() {
         if (!report) return;
-        // Keep the selected chart runner stable as snapshots refresh.
+        // Keep long-term data available even for disconnected/removed runners.
         const runners = latest.runners || [], previous = chartRunner.value;
-        const ordered = runners.slice().sort((a,b)=>(a.project||a.name).localeCompare(b.project||b.name));
-        const ids = ordered.map(r=>r.id);
+        const catalog = new Map((report.runners || []).map(r=>[r.id,r]));
+        for(const r of runners) catalog.set(r.id,r);
+        for(const id of Object.keys(report.series || {})) if(!catalog.has(id)) catalog.set(id,{id,name:id});
+        const ordered = [...catalog.values()].sort((a,b)=>(a.project||a.name||a.id).localeCompare(b.project||b.name||b.id));
+        const ids = ['__all__',...ordered.map(r=>r.id)];
         if (JSON.stringify([...chartRunner.options].map(o=>o.value)) !== JSON.stringify(ids)) {
             chartRunner.replaceChildren();
+            append(chartRunner,'option','All runners (aggregate)').value='__all__';
             for(const r of ordered) {
-                const option = append(chartRunner,'option',r.project||r.display_name||r.name);
+                const option = append(chartRunner,'option',(r.project||r.display_name||r.name||r.id)+(r.host?' · '+r.host:''));
                 option.value = r.id;
             }
-            if(ids.includes(previous)) chartRunner.value=previous;
+            chartRunner.value=ids.includes(previous)?previous:'__all__';
         }
         plotList.replaceChildren();
-        const r = runners.find(item=>item.id===chartRunner.value);
-        if(!r) append(plotList,'p','No discovered runners yet.','muted');
+        const all = chartRunner.value==='__all__';
+        const r = catalog.get(chartRunner.value);
+        const points = all ? (report.aggregate || []) : (report.series[r?.id] || []);
+        if(!points.length) append(plotList,'p','No observed workload samples in this time range.','muted');
         else {
-            const points = report.series[r.id] || [];
-            if(!points.length) append(plotList,'p','History appears as samples accumulate.','muted');
-            else {
-                const grid = append(plotList,'div',undefined,'plot-grid');
-                chart(grid, points, 'cpu', '#70aafa', 'CPU (% of one core)', Math.max(100, r.cores * 100 || 100, ...points.map(p => p.cpu)));
-                chart(grid, points, 'ram', '#49d59a', 'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100));
-                chart(grid, points, 'active', '#f2c36a', 'Active samples (%)', 100);
-            }
+            const grid = append(plotList,'div',undefined,'plot-grid');
+            chart(grid, points, 'cpu', '#70aafa', all?'Total CPU (% of one core)':'CPU (% of one core)', Math.max(100, all?0:(r?.cores||1)*100, ...points.map(p => p.cpu)));
+            chart(grid, points, 'ram', '#49d59a', all?'Total memory (MB RSS)':'Memory (MB RSS)', Math.max(100, Math.ceil(Math.max(...points.map(p => p.ram)) / 100) * 100));
+            chart(grid, points, 'active', '#f2c36a', all?'Average concurrent active runners':'Active samples (%)', all?Math.max(1,Math.ceil(Math.max(...points.map(p=>p.active)))):100);
+        }
+        append(plotList,'p',all?'Totals cover observed runners, including historical runners; missing observations are not treated as zero. RSS may count shared memory.':'Gaps indicate missing observations.','subtle');
+        statsSummary.replaceChildren();
+        const totals=(report.stats||[]).reduce((t,row)=>({
+            completed:t.completed+row.completed, success:t.success+row.success,
+            timed:t.timed+row.timed_jobs, seconds:t.seconds+(row.average_seconds||0)*row.timed_jobs
+        }),{completed:0,success:0,timed:0,seconds:0});
+        for(const [label,value] of [['Completed jobs',totals.completed],['Succeeded',totals.success],['Success rate',totals.completed?(100*totals.success/totals.completed).toFixed(1)+'%':'—'],['Avg. duration',dur(totals.timed?totals.seconds/totals.timed:null)]]) {
+            const metric=append(statsSummary,'div',undefined,'host-metric');
+            append(metric,'small',label);append(metric,'strong',value);
         }
         statsList.replaceChildren();
         const table = append(statsList, 'table', undefined, 'data-table');
@@ -419,7 +438,8 @@
             const tr = append(body, 'tr');
             for (const val of [row.scope, row.completed, row.success, row.completed ? (100 * row.success / row.completed).toFixed(1) + '%' : '—', dur(row.average_seconds), row.timed_jobs]) append(tr, 'td', val);
         }
-        append(statsList, 'p', 'Based on locally observed completion logs, not all GitHub runs. The average includes only jobs with known durations.', 'muted');
+        if (!(report.stats || []).length) append(statsList, 'p', 'No completed jobs in this range.', 'muted');
+        append(statsList, 'p', 'Based on locally observed completion logs, not all GitHub runs. The average includes only jobs with known durations; data predating retention may be unavailable.', 'muted');
         historyList.replaceChildren();
         const jobTable = append(historyList, 'table', undefined, 'data-table job-history-table');
         const jobHead = append(append(jobTable, 'thead'), 'tr');
@@ -459,7 +479,7 @@
         for (const a of report.alerts) append(alertList, 'p', fmtTime(a.stamp) + ' · ' + a.message);
     }
     async function refreshHistory(force = false) {
-        if (fetching || (!force && Date.now() - lastHistory < 15000)) return;
+        if (fetching || (!force && Date.now() - lastHistory < (hours > 168 ? 120000 : 15000))) return;
         fetching = true;
         const requested = hours;
         try {
@@ -479,13 +499,14 @@
         }
     }
     function setRange(value) {
-        hours = value; report = null; plotList.replaceChildren(el('p', 'Loading history…'));
-        day.classList.toggle('selected', value === 24);
-        week.classList.toggle('selected', value === 168);
+        hours = value; report = null; mobileJobLimit=20;
+        statsSummary.replaceChildren();
+        for(const panel of [plotList,statsList,historyList,alertList]) panel.replaceChildren(el('p', 'Loading history…'));
+        for(const [key,button] of rangeButtons) {
+            button.classList.toggle('selected',key===value);button.setAttribute('aria-pressed',String(key===value));
+        }
         refreshHistory(true);
     }
-    day.onclick = () => setRange(24);
-    week.onclick = () => setRange(168);
 
     async function control(r, action) {
         const bulk=r===null, target=bulk?'all local runner services':(r.display_name||r.name);

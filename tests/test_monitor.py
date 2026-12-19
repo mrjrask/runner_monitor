@@ -164,6 +164,54 @@ class RunnerTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_two_year_rollups_preserve_weighted_aggregate_and_retention(self):
+        with tempfile.TemporaryDirectory() as d:
+            history = mf.History(Path(d) / 'history.sqlite3')
+            now = 1_800_000_000
+            old = now - 729 * mf.DAY
+            a = {'id':'a','name':'A','host':'mac','project':'owner/a','scope':'https://github.com/owner/a',
+                 'status':'Active','cpu':10,'ram':100,'history':[{'name':'old','finished':old-1,'result':'Succeeded','duration':10}]}
+            b = {**a,'id':'b','name':'B','cpu':20,'ram':200,'history':[]}
+            history.record([a,b], old)
+            history.record([a], old+30)
+            history.record([{**a,'status':'Stopped'}], old+60)
+            # Third sample: CPU/RAM sum 10/100; no active runners.
+            history.record([], now)
+            report = history.report(17520, now)
+            self.assertEqual(report['step'],86400)
+            self.assertEqual(report['stats'][0]['completed'],1)
+            self.assertEqual(report['aggregate'][0]['count'],3)
+            self.assertAlmostEqual(report['aggregate'][0]['cpu'],16.7)
+            self.assertAlmostEqual(report['aggregate'][0]['ram'],166.7)
+            self.assertEqual(report['aggregate'][0]['active'],1.0)
+            self.assertEqual(report['series']['a'][0]['active'],66.7)
+            self.assertEqual({r['id'] for r in report['runners']},{'a','b'})
+            self.assertEqual(len(report['alerts']),1)
+            self.assertEqual(history.report(168,now)['series'],{})
+            with history.connect() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM samples').fetchone()[0],0)
+            history.record([],now+3*mf.DAY)
+            report=history.report(17520,now+3*mf.DAY)
+            self.assertEqual(report['series'],{})
+            self.assertEqual(report['aggregate'],[])
+            self.assertEqual(report['stats'],[])
+            self.assertEqual(report['alerts'],[])
+
+    def test_recent_and_archived_samples_merge_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as d:
+            history=mf.History(Path(d)/'history.sqlite3')
+            now=1_800_000_000
+            runner={'id':'r','name':'R','host':'mac','scope':'repo','status':'Active','cpu':50,'ram':100,'history':[]}
+            history.record([runner],now-3*mf.DAY)
+            history.record([runner],now-30)
+            history.record([{**runner,'status':'Stopped'}],now)
+            report=history.report(168,now)
+            self.assertEqual(sum(p['count'] for p in report['series']['r']),3)
+            self.assertEqual(sum(p['count'] for p in report['aggregate']),3)
+            for hours,step in mf.HISTORY_RANGES.items():
+                self.assertEqual(history.report(hours,now)['step'],step)
+            self.assertEqual(history.report(999999,now)['hours'],24)
+
     def test_samples_jobs_alerts_and_retention(self):
         with tempfile.TemporaryDirectory() as d:
             db = mf.History(Path(d) / "history.sqlite3")
@@ -335,6 +383,12 @@ class HTTPTests(unittest.TestCase):
             for path in ("/api/control", "/api/ci-policy", "/api/storage", "/api/queue"):
                 self.assertEqual(self.request(port, "POST", path, headers, "{}")[0], 403)
         self.assertTrue(self.monitor.snapshot["runners"][0]["manageable"])
+
+    def test_history_api_accepts_long_ranges_and_caps_invalid_values(self):
+        port = self.server()
+        for query, expected in [('17520',17520),('8760',8760),('2160',2160),('999999999',24),('bad',24),('24&hours=17520',24)]:
+            self.assertEqual(self.request(port, 'GET', '/api/history?hours='+query)[0],200)
+            self.monitor.history.report.assert_called_with(expected)
 
     def test_dashboard_and_csrf(self):
         port = self.server()

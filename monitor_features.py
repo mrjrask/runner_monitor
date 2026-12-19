@@ -12,6 +12,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 DAY = 86400
+HISTORY_DAYS = 730
+ROLLUP_STEP = 1800
+ALL_RUNNERS = '__all__'
+HISTORY_RANGES = {24: 300, 168: 1800, 720: 3600, 2160: 10800,
+                  4320: 21600, 8760: 43200, 17520: 86400}
 
 
 def runner_id(host, path):
@@ -64,13 +69,22 @@ class History:
                 CREATE TABLE IF NOT EXISTS samples(
                     runner TEXT, stamp INTEGER, cpu REAL, ram REAL, active INTEGER,
                     PRIMARY KEY(runner, stamp));
+                CREATE INDEX IF NOT EXISTS samples_stamp ON samples(stamp);
+                CREATE TABLE IF NOT EXISTS history_rollups(
+                    runner TEXT, stamp INTEGER, cpu_sum REAL, ram_sum REAL,
+                    active_sum REAL, count INTEGER, PRIMARY KEY(runner, stamp));
+                CREATE INDEX IF NOT EXISTS rollups_stamp ON history_rollups(stamp);
+                CREATE TABLE IF NOT EXISTS history_runners(
+                    runner TEXT PRIMARY KEY, project TEXT, name TEXT, host TEXT, cores INTEGER);
                 CREATE TABLE IF NOT EXISTS jobs(
                     runner TEXT, scope TEXT, name TEXT, finished REAL, result TEXT, duration REAL,
                     PRIMARY KEY(runner, name, finished, result));
+                CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished);
                 CREATE TABLE IF NOT EXISTS states(
                     runner TEXT PRIMARY KEY, state TEXT);
                 CREATE TABLE IF NOT EXISTS alerts(
                     id INTEGER PRIMARY KEY, stamp REAL, runner TEXT, message TEXT);
+                CREATE INDEX IF NOT EXISTS alerts_stamp ON alerts(stamp);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
             if "project" not in columns:
@@ -92,6 +106,9 @@ class History:
         with self.connect() as db:
             for r in runners:
                 key = r["id"]
+                db.execute("INSERT OR REPLACE INTO history_runners VALUES (?,?,?,?,?)",
+                           (key, r.get('project') or repository_project(r.get('scope')),
+                            r.get('display_name') or r.get('name'), r.get('host'), r.get('cores')))
                 state = r["status"]
                 if r.get("github") == "Offline":
                     state = "Offline"
@@ -125,38 +142,88 @@ class History:
                         db.execute("INSERT INTO alerts(stamp,runner,message) VALUES (?,?,?)", (now, key, message))
                         notices.append(message)
                 db.execute("INSERT OR REPLACE INTO states VALUES (?,?)", (key, state))
-            db.execute("DELETE FROM samples WHERE stamp < ?", (now - 8 * DAY,))
-            db.execute("DELETE FROM jobs WHERE finished < ?", (now - 90 * DAY,))
-            db.execute("DELETE FROM alerts WHERE stamp < ?", (now - 90 * DAY,))
+            self.compact(db, now)
         return notices
+
+    @staticmethod
+    def compact(db, now):
+        # Archive complete half-hours older than two days atomically; the
+        # retained sums and counts preserve sample-weighted averages.
+        cutoff = int((now - 2 * DAY) // ROLLUP_STEP) * ROLLUP_STEP
+        expiry = now - HISTORY_DAYS * DAY
+        db.execute("DELETE FROM samples WHERE stamp < ?", (expiry,))
+        if db.execute("SELECT 1 FROM samples WHERE stamp < ? LIMIT 1", (cutoff,)).fetchone():
+            db.execute("""
+                INSERT INTO history_rollups
+                SELECT runner, stamp / 1800 * 1800, SUM(cpu), SUM(ram), SUM(active), COUNT(*)
+                FROM samples WHERE stamp < ? GROUP BY runner, 2
+                ON CONFLICT(runner,stamp) DO UPDATE SET
+                    cpu_sum=cpu_sum+excluded.cpu_sum, ram_sum=ram_sum+excluded.ram_sum,
+                    active_sum=active_sum+excluded.active_sum, count=count+excluded.count
+                """, (cutoff,))
+            # Sum runners at the same instant, then average these totals over
+            # the bucket. Missing observations are not fabricated as zeroes.
+            db.execute("""
+                INSERT INTO history_rollups
+                SELECT ?, stamp / 1800 * 1800, SUM(cpu), SUM(ram), SUM(active), COUNT(*)
+                FROM (SELECT stamp, SUM(cpu) cpu, SUM(ram) ram, SUM(active) active
+                      FROM samples WHERE stamp < ? GROUP BY stamp)
+                GROUP BY 2
+                ON CONFLICT(runner,stamp) DO UPDATE SET
+                    cpu_sum=cpu_sum+excluded.cpu_sum, ram_sum=ram_sum+excluded.ram_sum,
+                    active_sum=active_sum+excluded.active_sum, count=count+excluded.count
+                """, (ALL_RUNNERS, cutoff))
+            db.execute("DELETE FROM samples WHERE stamp < ?", (cutoff,))
+        db.execute("DELETE FROM history_rollups WHERE stamp < ?", (expiry // ROLLUP_STEP * ROLLUP_STEP,))
+        db.execute("DELETE FROM jobs WHERE finished < ?", (expiry,))
+        db.execute("DELETE FROM alerts WHERE stamp < ?", (expiry,))
 
     def report(self, hours=24, now=None):
         now = time.time() if now is None else now
-        hours = 168 if hours == 168 else 24
-        step = 1800 if hours == 168 else 300
+        hours = hours if hours in HISTORY_RANGES else 24
+        step = HISTORY_RANGES[hours]
         cutoff = now - hours * 3600
+        archive_cutoff = int(cutoff // ROLLUP_STEP) * ROLLUP_STEP
         with self.connect() as db:
             samples = db.execute("""
-                SELECT runner, CAST(stamp / ? AS INTEGER) * ?, AVG(cpu), AVG(ram),
-                       AVG(active), COUNT(*)
-                FROM samples WHERE stamp >= ? GROUP BY runner, 2 ORDER BY 2
-                """, (step, step, cutoff)).fetchall()
+                WITH combined AS (
+                    SELECT runner, stamp, cpu, ram, active, 1 AS n
+                    FROM samples WHERE stamp >= ? AND stamp <= ?
+                    UNION ALL
+                    SELECT ?, stamp, SUM(cpu), SUM(ram), SUM(active), 1
+                    FROM samples WHERE stamp >= ? AND stamp <= ? GROUP BY stamp
+                    UNION ALL
+                    SELECT runner, stamp, cpu_sum, ram_sum, active_sum, count
+                    FROM history_rollups WHERE stamp >= ? AND stamp <= ? AND ? >= 1800
+                )
+                SELECT runner, CAST(stamp / ? AS INTEGER) * ?,
+                       1.0*SUM(cpu)/SUM(n), 1.0*SUM(ram)/SUM(n), 1.0*SUM(active)/SUM(n), SUM(n)
+                FROM combined GROUP BY runner, 2 ORDER BY 2
+                """, (cutoff, now, ALL_RUNNERS, cutoff, now, archive_cutoff, now, step, step, step)).fetchall()
             jobs = db.execute("""
                 SELECT scope, COUNT(*),
                        SUM(CASE WHEN lower(result) IN ('success','succeeded') THEN 1 ELSE 0 END),
                        AVG(duration), COUNT(duration)
-                FROM jobs WHERE finished >= ? GROUP BY scope ORDER BY scope
-                """, (cutoff,)).fetchall()
+                FROM jobs WHERE finished >= ? AND finished <= ? GROUP BY scope ORDER BY scope
+                """, (cutoff, now)).fetchall()
             recent_jobs = db.execute("""
                 SELECT runner, project, name, finished, result, duration
-                FROM jobs WHERE finished >= ? ORDER BY finished DESC LIMIT 200
-                """, (cutoff,)).fetchall()
-            alerts = db.execute("SELECT id,stamp,message FROM alerts ORDER BY id DESC LIMIT 100").fetchall()
+                FROM jobs WHERE finished >= ? AND finished <= ? ORDER BY finished DESC LIMIT 200
+                """, (cutoff, now)).fetchall()
+            alerts = db.execute("SELECT id,stamp,message FROM alerts WHERE stamp >= ? AND stamp <= ? ORDER BY id DESC LIMIT 100", (cutoff, now)).fetchall()
+            metadata = db.execute("SELECT runner, project, name, host, cores FROM history_runners").fetchall()
         series = {}
+        aggregate = []
         for key, stamp, cpu, ram, active, count in samples:
-            series.setdefault(key, []).append(dict(stamp=stamp, cpu=round(cpu, 1),
-                ram=round(ram, 1), active=round(active * 100, 1), count=count))
-        return {"hours": hours, "series": series,
+            point = dict(stamp=stamp, cpu=round(cpu, 1), ram=round(ram, 1),
+                         active=round(active if key == ALL_RUNNERS else active * 100, 1), count=count)
+            if key == ALL_RUNNERS:
+                aggregate.append(point)
+            else:
+                series.setdefault(key, []).append(point)
+        return {"hours": hours, "step": step, "series": series, "aggregate": aggregate,
+                "runners": [{"id": key, "project": project, "name": name, "host": host, "cores": cores}
+                            for key, project, name, host, cores in metadata if key in series],
                 "stats": [{"scope": scope, "completed": count, "success": success,
                            "average_seconds": average, "timed_jobs": timed}
                           for scope, count, success, average, timed in jobs],
