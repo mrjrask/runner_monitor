@@ -1,5 +1,64 @@
 'use strict';
 (() => {
+    // All mutating requests use the same localhost-only management session.
+    // Retry ONLY an explicit session rejection: a broken connection could mean
+    // the operation already ran, so never replay an ambiguous POST.
+    const controlMeta = document.querySelector('meta[name=control-token]');
+    let sessionRefresh = null;
+    async function managementJSON(response) {
+        if (!(response.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) {
+            if (response.status === 403) throw Error('Management access denied (HTTP 403). Reload the localhost dashboard on the Mac.');
+            throw Error('Unexpected monitor response (HTTP '+response.status+'). Check runner status before retrying.');
+        }
+        try {
+            const data=await response.json();
+            if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Invalid response');
+            return data;
+        } catch (_) {
+            throw Error('Invalid monitor response (HTTP '+response.status+'). Check runner status before retrying.');
+        }
+    }
+    async function renewSession() {
+        if (!sessionRefresh) {
+            sessionRefresh = (async () => {
+                const response = await fetch('/api/control-session', {
+                    cache:'no-store', headers:{'X-Runner-Session':'refresh'}
+                });
+                const data = await managementJSON(response);
+                if (!response.ok || typeof data.token !== 'string' || !data.token)
+                    throw Error(data.message || 'Cannot renew management session. Reload the localhost dashboard.');
+                controlMeta.content = data.token;
+            })().finally(()=>{sessionRefresh=null});
+        }
+        return sessionRefresh;
+    }
+    async function managementPost(path, body) {
+        if (!controlMeta?.content)
+            throw Error('Management is available only from the localhost dashboard on the Mac.');
+        for (let attempt=0; attempt<2; attempt++) {
+            const token=controlMeta.content;
+            let response;
+            try {
+                response=await fetch(path,{method:'POST',cache:'no-store',
+                    headers:{'Content-Type':'application/json','X-Runner-Control':token},
+                    body:JSON.stringify(body)});
+            } catch (_) {
+                throw Error('Monitor connection interrupted. Check runner status before retrying; the request may have been applied.');
+            }
+            const data=await managementJSON(response);
+            if (response.status===403 && data.code==='session_expired') {
+                if (attempt) throw Error('Management session changed again. Reload the dashboard and try again.');
+                // Another request may already have renewed our shared token.
+                if (controlMeta.content===token) {
+                    try {await renewSession()}
+                    catch (_) {throw Error('Could not renew the management session. Reload the localhost dashboard and try again.')}
+                }
+                continue;
+            }
+            if (!response.ok) throw Error(data.message || 'Management request failed (HTTP '+response.status+')');
+            return data;
+        }
+    }
     const ext = document.getElementById('extensions');
     const overview = document.getElementById('overview');
     const tabs = document.getElementById('extension-tabs');
@@ -65,13 +124,7 @@
         workerSave.disabled = true;
         workerInput.disabled = true;
         try {
-            const response = await fetch('/api/ci-policy', {
-                method: 'POST', headers: {'Content-Type': 'application/json',
-                    'X-Runner-Control': document.querySelector('meta[name=control-token]').content},
-                body: JSON.stringify({workers})
-            });
-            const data = await response.json();
-            if (!response.ok) throw Error(data.message || 'Save failed');
+            const data = await managementPost('/api/ci-policy', {workers});
             workerInput.value = data.workers;
             if(latest.ci_policy) latest.ci_policy.workers=data.workers;
             policyDirty = false;
@@ -166,12 +219,7 @@
         if(storageBusy)return;
         storageBusy=true;cleanupButton.disabled=true;storageSave.disabled=true;
         try {
-            const response=await fetch('/api/storage',{method:'POST',headers:{
-                'Content-Type':'application/json',
-                'X-Runner-Control':document.querySelector('meta[name=control-token]').content},
-                body:JSON.stringify(body)});
-            const data=await response.json();
-            if(!response.ok)throw Error(data.message||'Storage request failed');
+            const data=await managementPost('/api/storage',body);
             storageNotice.textContent=data.message;
             if(body.action==='settings')storageDirty=false;
         } catch(e){storageNotice.textContent=e.message}
@@ -272,11 +320,7 @@
         if(prompt&&!confirm(prompt))return;
         queueBusy=true;guardFeedback.textContent='';renderQueue(latest);
         try{
-            const response=await fetch('/api/queue',{method:'POST',headers:{'Content-Type':'application/json',
-                'X-Runner-Control':document.querySelector('meta[name=control-token]').content},
-                body:JSON.stringify({action,project,run_id:runId,confirmed:true})});
-            const result=await response.json();
-            if(!response.ok)throw Error(result.message||'Request failed');
+            const result=await managementPost('/api/queue',{action,project,run_id:runId,confirmed:true});
             queueNotice.textContent=result.message;
             if(action==='pause'||action==='resume') {
                  latest.queue_policy.paused=typeof result.paused==='boolean'?result.paused:action==='pause';
@@ -612,13 +656,14 @@
         notice.textContent='Requesting '+action+' for '+target+'…';
         window.redraw?.();
         try {
-            const response=await fetch('/api/control',{method:'POST',
-                headers:{'Content-Type':'application/json','X-Runner-Control':document.querySelector('meta[name=control-token]').content},
-                body:JSON.stringify({id:bulk?'all':r.id,action})});
-            const data=await response.json();
-            notice.textContent=data.message||(response.ok?'Request completed':'Request failed');
+            const data=await managementPost('/api/control',{id:bulk?'all':r.id,action});
+            notice.textContent=data.message||'Request completed';
         }catch(e){notice.textContent='Management request failed: '+e.message}
-        finally{pending=false;window.redraw?.()}
+        finally{
+            // Even after a failed response, the service may have changed.
+            // Force a real snapshot even when periodic refresh is paused.
+            try {await window.refreshRunnerStatus?.()} finally {pending=false;window.redraw?.()}
+        }
     }
     window.runnerControlPending=()=>pending;
     window.runnerBulkControl=action=>control(null,action);

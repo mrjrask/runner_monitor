@@ -329,6 +329,31 @@ class ManagementTests(unittest.TestCase):
                              ["print", "enable", "bootstrap"])
 
 
+class ControlRefreshTests(unittest.TestCase):
+    def test_control_wakes_collectors_even_on_failure(self):
+        monitor = rm.Monitor.__new__(rm.Monitor)
+        monitor.args = argparse.Namespace(manage=True, root=[], projects={})
+        monitor.control_lock = threading.Lock()
+        monitor.local_wake = threading.Event()
+        monitor.api_wake = threading.Event()
+        root = Path("/mock/runner")
+        with patch.object(rm.platform, "system", return_value="Darwin"), \
+                patch.object(rm, "discover", return_value={root: {}}), \
+                patch.object(rm, "runner_id", return_value="r"), \
+                patch.object(monitor, "_control_one", return_value="OK") as control:
+            self.assertEqual(monitor.control("r", "start"), "OK")
+            self.assertTrue(monitor.local_wake.is_set())
+            self.assertTrue(monitor.api_wake.is_set())
+            monitor.local_wake.clear()
+            monitor.api_wake.clear()
+            control.side_effect = RuntimeError("launchctl failed")
+            with self.assertRaisesRegex(RuntimeError, "launchctl failed"):
+                monitor.control("r", "stop")
+            self.assertTrue(monitor.local_wake.is_set())
+            self.assertTrue(monitor.api_wake.is_set())
+            self.assertFalse(monitor.control_lock.locked())
+
+
 class HTTPTests(unittest.TestCase):
     def setUp(self):
         self.monitor = Mock()
@@ -336,10 +361,10 @@ class HTTPTests(unittest.TestCase):
         self.monitor.history.report.return_value = {"hours": 24}
         self.monitor.control.return_value = "OK"
 
-    def server(self, metrics=False):
-        server = rm.ThreadingHTTPServer(("127.0.0.1", 0), rm.make_handler(self.monitor, 0, "test-token", metrics))
+    def server(self, metrics=False, token="test-token"):
+        server = rm.ThreadingHTTPServer(("127.0.0.1", 0), rm.make_handler(self.monitor, 0, token, metrics))
         port = server.server_address[1]
-        server.RequestHandlerClass = rm.make_handler(self.monitor, port, "test-token", metrics)
+        server.RequestHandlerClass = rm.make_handler(self.monitor, port, token, metrics)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -402,6 +427,48 @@ class HTTPTests(unittest.TestCase):
                    "Content-Type": "application/json"}
         self.assertEqual(self.request(port, "POST", "/api/control", headers, '{"id":"r","action":"start"}')[0], 200)
         self.monitor.control.assert_called_once_with("r", "start")
+
+    def test_restarted_session_rejects_stale_token_without_executing(self):
+        # The restarted service has a new token while an older tab is open.
+        port = self.server(token="new-token")
+        origin = f"http://127.0.0.1:{port}"
+        stale = {"Origin": origin, "X-Runner-Control": "old-token",
+                 "Content-Type": "application/json"}
+        for target, action in (("r", "start"), ("r", "stop"), ("all", "start"), ("all", "stop")):
+            with self.subTest(target=target, action=action):
+                body = json.dumps({"id": target, "action": action})
+                self.monitor.control.reset_mock()
+                status, rejected = self.request(port, "POST", "/api/control", stale, body)
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(rejected)["code"], "session_expired")
+                self.monitor.control.assert_not_called()
+                status, session = self.request(port, "GET", "/api/control-session",
+                                               {"X-Runner-Session": "refresh"})
+                self.assertEqual(status, 200)
+                fresh = {**stale, "X-Runner-Control": json.loads(session)["token"]}
+                self.assertEqual(self.request(port, "POST", "/api/control", fresh, body)[0], 200)
+                self.monitor.control.assert_called_once_with(target, action)
+
+    def test_control_session_is_local_and_same_origin_only(self):
+        port = self.server()
+        self.assertEqual(self.request(port, "GET", "/api/control-session")[0], 403)
+        headers = {"X-Runner-Session": "refresh"}
+        self.assertEqual(self.request(port, "GET", "/api/control-session",
+                                      {**headers, "Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.request(port, "GET", "/api/control-session",
+                                      {**headers, "Host": "evil.example"})[0], 403)
+        with patch.object(rm, "access_mode", return_value="lan"):
+            status, body = self.request(port, "GET", "/api/control-session", headers)
+            self.assertEqual(status, 403)
+            self.assertNotIn(b"test-token", body)
+        metrics = self.server(True)
+        self.assertEqual(self.request(metrics, "GET", "/api/control-session", headers)[0], 404)
+        # An invalid origin is not classified as a renew-able session error.
+        status, body = self.request(port, "POST", "/api/control",
+                                    {"Origin": "https://evil.example", "X-Runner-Control": "wrong"}, "{}")
+        self.assertEqual(status, 403)
+        self.assertNotEqual(json.loads(body).get("code"), "session_expired")
+        self.monitor.control.assert_not_called()
 
     def test_storage_management_requires_csrf(self):
         port = self.server()

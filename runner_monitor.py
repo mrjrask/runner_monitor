@@ -524,12 +524,14 @@ class Monitor:
         self.queue_lock = threading.Lock()
         self.queue_operation = {'running': False, 'message': ''}
         self.api_wake = threading.Event()
+        self.local_wake = threading.Event()
         self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
         self.storage = Storage(args.state / 'storage.sqlite3', POLICY_FILE, self.storage_idle, self.control_lock)
 
     def local_loop(self):
         while not self.stop.is_set():
+            self.local_wake.clear()
             try:
                 local = local_snapshot(self.args)
                 if time.time() - self.metrics.get('updated', 0) >= 15:
@@ -560,7 +562,7 @@ class Monitor:
             except Exception as exc:
                 with self.lock:
                     self.snapshot = {**self.snapshot, 'message': 'Collection error: ' + type(exc).__name__}
-            self.stop.wait(self.args.interval)
+            self.local_wake.wait(self.args.interval)
 
     def storage_idle(self, runner):
         # An online listener may accept work between an API check and deletion.
@@ -634,6 +636,7 @@ class Monitor:
 
     def api_loop(self):
         while not self.stop.is_set():
+            self.api_wake.clear()
             cache, new = {}, {}
             with self.lock:
                 runners = list(self.local) + [r for remote in self.remotes.values() for r in remote['runners']]
@@ -649,8 +652,8 @@ class Monitor:
                                     'github_updated': time.time()}
             with self.lock:
                 self.api = new
+            self.local_wake.set()
             self.api_wake.wait(60)
-            self.api_wake.clear()
 
     def queue_projects(self):
         # Only repository-scoped, locally registered projects may be mutated.
@@ -788,6 +791,9 @@ class Monitor:
             raise ValueError('Unknown local runner')
         finally:
             self.control_lock.release()
+            # A partial or failed operation may also have changed service state.
+            self.local_wake.set()
+            self.api_wake.set()
 
 
 HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Actions Runner Monitor</title><style>
@@ -812,7 +818,7 @@ button,input,select{min-height:44px;font-size:16px}button{font-size:14px}
 <nav id="extension-tabs" class="ext-tabs" aria-label="Additional monitoring views"></nav><section id="extensions"></section>
 <div class="foot">CPU is summed process CPU (% of one core); RSS may include shared pages. Queues are repository-wide workflow counts, not runner assignments. History is locally observed, not all GitHub runs. Listening does not guarantee GitHub connectivity. Localhost management · optional read-only LAN access.</div></main><script>
 const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e};const add=(p,tag,t,c)=>{let e=node(tag,t,c);p.append(e);return e};const fmt=n=>n==null?'—':Number(n).toLocaleString();const clock=t=>t?new Date(t*1000).toLocaleString():'—';const duration=s=>{if(s==null)return '—';s=Math.max(0,Math.floor(s));return (Math.floor(s/3600)?Math.floor(s/3600)+'h ':'')+Math.floor(s%3600/60)+'m '+s%60+'s'};
-let paused=false,working=false,lastData=null,selectedRunner=null;
+let paused=false,lastData=null,selectedRunner=null;
 $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
 const recent=r=>(r.history||[])[0];
 const attention=r=>!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
@@ -920,8 +926,31 @@ function renderTable(d){
 function redraw(){if(lastData)renderTable(lastData)}
 $('start-all').onclick=()=>window.runnerBulkControl?.('start');$('stop-all').onclick=()=>window.runnerBulkControl?.('stop');
 for(const id of ['runner-search','runner-filter','runner-sort'])$(id).addEventListener(id==='runner-search'?'input':'change',redraw);
-async function refresh(){if(paused||working)return;working=true;try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let data=await r.json();render(data);window.runnerExtras?.(data)}catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}finally{working=false}}
-window.addEventListener('DOMContentLoaded',()=>{refresh();setInterval(refresh,2000)});
+let statusRequest=null;
+async function refresh(force=false){
+    if(paused&&!force)return;
+    if(statusRequest){
+        if(!force)return;
+        await statusRequest;
+        return refresh(true);
+    }
+    statusRequest=(async()=>{
+        try{
+            const r=await fetch('/api/status',{cache:'no-store'});
+            if(!r.ok)throw Error('HTTP '+r.status);
+            const data=await r.json();render(data);window.runnerExtras?.(data);
+        }catch(e){$('message').textContent='Monitor connection unavailable: '+e.message}
+    })();
+    try{await statusRequest}finally{statusRequest=null}
+}
+window.refreshRunnerStatus=async()=>{
+    await refresh(true);
+    // launchctl may return before the listener exits/starts or the collector
+    // publishes its woken snapshot. Verify again even if refresh is paused.
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    await refresh(true);
+};
+window.addEventListener('DOMContentLoaded',()=>{refresh();setInterval(()=>refresh(),2000)});
 </script><script src="/dashboard.js"></script></body></html>'''
 
 
@@ -1058,6 +1087,15 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
                 self.respond(page.encode(), content_type='text/html; charset=utf-8')
             elif path.path == '/dashboard.js':
                 self.respond(Path(__file__).with_name('dashboard.js').read_bytes(), content_type='text/javascript; charset=utf-8')
+            elif path.path == '/api/control-session':
+                # Same-origin JavaScript must explicitly request renewal. Never
+                # reveal a token on LAN, metrics, or unexpected origins.
+                origin = self.headers.get('Origin')
+                if (mode != 'local' or self.headers.get('X-Runner-Session') != 'refresh'
+                        or origin not in (None, f'http://127.0.0.1:{port}', f'http://localhost:{port}')):
+                    self.respond({'message': 'Management is available only from the localhost dashboard'}, 403)
+                else:
+                    self.respond({'token': token})
             elif path.path == '/api/status':
                 snapshot = monitor.snapshot
                 # The marker can change from Terminal or another dashboard between polls.
@@ -1075,12 +1113,17 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
 
         def do_POST(self):
             if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage', '/api/queue'):
-                self.send_error(403)
+                self.respond({'message': 'Management is available only from the localhost dashboard'}, 403)
                 return
             origin = self.headers.get('Origin')
-            if origin not in (f'http://127.0.0.1:{port}', f'http://localhost:{port}') or not secrets.compare_digest(
-                    self.headers.get('X-Runner-Control', ''), token):
-                self.send_error(403)
+            if origin not in (f'http://127.0.0.1:{port}', f'http://localhost:{port}'):
+                self.respond({'message': 'Management request rejected: unexpected origin. Open the localhost dashboard.'}, 403)
+                return
+            if not secrets.compare_digest(self.headers.get('X-Runner-Control', '').encode(), token.encode()):
+                # Distinguish a rejected (not executed) POST from an uncertain
+                # network failure so the dashboard can safely retry just once.
+                self.respond({'code': 'session_expired',
+                              'message': 'Management session expired; renew the localhost session and retry'}, 403)
                 return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
@@ -1145,6 +1188,8 @@ def main():
         pass
     finally:
         monitor.stop.set()
+        monitor.local_wake.set()
+        monitor.api_wake.set()
         for extra in servers[1:]:
             extra.shutdown()
         for listener in servers:
