@@ -110,7 +110,9 @@ class History:
                            (key, r.get('project') or repository_project(r.get('scope')),
                             r.get('display_name') or r.get('name'), r.get('host'), r.get('cores')))
                 state = r["status"]
-                if r.get("github") == "Offline":
+                if r.get("automation", {}).get("sleeping"):
+                    state = "Sleeping"
+                elif r.get("github") == "Offline":
                     state = "Offline"
                 if state != "Unknown" and r.get("cpu") is not None:
                     db.execute("INSERT OR IGNORE INTO samples VALUES (?,?,?,?,?)",
