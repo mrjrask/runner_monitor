@@ -207,7 +207,7 @@ class AutoRunners:
                                      (event.get('runner') == key or
                                       ('runner' not in event and event.get('project') == r.get('project')))), None)
                 intentional_stop = bool(last_success and last_success.get('action') == 'stop')
-                sleeping = (self.policy['enabled'] and not self.error and mode in ('on_demand', 'disabled')
+                sleeping = (self.policy['enabled'] and not self.error and mode == 'on_demand'
                             and r.get('status') == 'Stopped' and not r.get('github_error')
                             and (r.get('github') == 'Offline' or
                                  (intentional_stop and r.get('github') == 'Idle' and r.get('runner_verified'))))
