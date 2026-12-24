@@ -405,7 +405,7 @@ class HTTPTests(unittest.TestCase):
             self.assertFalse(data["runners"][0]["manageable"])
             self.assertFalse(data["ci_policy"]["manageable"])
             headers = {"Origin": f"http://127.0.0.1:{port}", "X-Runner-Control": "test-token"}
-            for path in ("/api/control", "/api/ci-policy", "/api/storage", "/api/queue"):
+            for path in ("/api/control", "/api/ci-policy", "/api/storage", "/api/queue", "/api/automation"):
                 self.assertEqual(self.request(port, "POST", path, headers, "{}")[0], 403)
         self.assertTrue(self.monitor.snapshot["runners"][0]["manageable"])
 
@@ -489,6 +489,17 @@ class HTTPTests(unittest.TestCase):
                    "Content-Type": "application/json"}
         self.assertEqual(self.request(port, "POST", "/api/queue", headers, '{"action":"clear_all","confirmed":true}')[0], 200)
         self.monitor.queue_action.assert_called_once_with({"action": "clear_all", "confirmed": True})
+
+    def test_automation_management_requires_csrf(self):
+        port = self.server()
+        self.monitor.auto_action.return_value = {"message": "saved"}
+        body = json.dumps({"action": "mode", "id": "all", "mode": "on_demand"})
+        origin = f"http://127.0.0.1:{port}"
+        self.assertEqual(self.request(port, "POST", "/api/automation", {"Origin": origin}, body)[0], 403)
+        self.monitor.auto_action.assert_not_called()
+        headers = {"Origin": origin, "X-Runner-Control": "test-token"}
+        self.assertEqual(self.request(port, "POST", "/api/automation", headers, body)[0], 200)
+        self.monitor.auto_action.assert_called_once_with(json.loads(body))
 
     def test_metrics_port_only_serves_summary(self):
         port = self.server(True)
