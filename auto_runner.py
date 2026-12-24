@@ -199,10 +199,22 @@ class AutoRunners:
             if eligible(r):
                 key = r['id']
                 mode = self.modes.get(key, 'manual')
+                # launchctl can stop the service before GitHub's poll reports Offline.
+                # Only a successful scheduler stop (not a failed request or unrelated
+                # manual shutdown) can bridge that lag, and a live worker always wins.
+                last_success = next((event for event in reversed(self.events)
+                                     if event.get('result') == 'Requested' and
+                                     (event.get('runner') == key or
+                                      ('runner' not in event and event.get('project') == r.get('project')))), None)
+                intentional_stop = bool(last_success and last_success.get('action') == 'stop')
+                sleeping = (self.policy['enabled'] and not self.error and mode in ('on_demand', 'disabled')
+                            and r.get('status') == 'Stopped' and not r.get('github_error')
+                            and (r.get('github') == 'Offline' or
+                                 (intentional_stop and r.get('github') == 'Idle' and r.get('runner_verified'))))
                 rows[key] = {'mode': mode, 'reason': self.reasons.get(key, ''),
                              'hold_until': self.holds.get(key), 'idle_since': self.idle_since.get(key),
                              'sleep_requested': key in self.sleep_requested,
-                             'sleeping': self.policy['enabled'] and not self.error and mode in ('on_demand', 'disabled') and r.get('status') == 'Stopped' and r.get('github') == 'Offline' and not r.get('github_error'),
+                             'sleeping': sleeping,
                              'last_idle_rss': self.last_rss.get(key)}
         return {'policy': dict(self.policy), 'runners': rows, 'manageable': manageable,
                 'error': self.error, 'events': list(reversed(self.events[-30:]))}
@@ -310,7 +322,7 @@ class AutoRunners:
         except (ValueError, RuntimeError, OSError) as exc:
             result = 'Skipped/failed: ' + str(exc)
         self.reasons[key] = action.title() + ': ' + result
-        self.events.append({'stamp': now, 'project': r.get('project'), 'action': action,
+        self.events.append({'stamp': now, 'runner': key, 'project': r.get('project'), 'action': action,
                             'reason': reason, 'result': result})
         self.events = self.events[-100:]
         return result == 'Requested'
