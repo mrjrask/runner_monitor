@@ -244,3 +244,52 @@ The always-visible **Guarded builds** control below the dashboard header shows t
 
 
 On phones, Completed jobs uses compact vertical cards instead of a horizontally scrolling table. Each card shows project, result, job, completion time, duration and runner. The first 20 entries are shown with a Show more jobs button for the remaining history; desktop retains the full table.
+
+### On-demand runner management (macOS)
+
+Open **Automation** on the localhost dashboard after upgrading. Automation is
+off by default, and every runner initially remains in Manual mode. Set the desired
+modes individually or apply On Demand to all eligible runners, then enable and
+save automatic settings. Only repository-scoped current-user LaunchAgents
+are eligible. Remote/system runners stay read-only. Existing registrations,
+workflow YAML, workspaces, CI job names, shared build lock, and N−1 worker policy
+are unchanged.
+
+- **On Demand:** start for a queued job whose labels match the registered runner.
+  Polling includes jobs within already-running workflows. Stop after five minutes
+  of confirmed idle state and no pending or active workflows, by default.
+- **Always On:** automatically restart a stopped service, subject to admission
+  limits. **Manual:** no automatic start/stop. **Disabled:** no automatic wake-up;
+  an already running service stops only after safe idle checks; use manual Stop
+  if immediate shutdown is desired.
+- Defaults: 60-second poll delay (plus request time), five-minute cooldown, two
+  running local services maximum for auto-start, 8 GiB estimated memory headroom,
+  pressure checks enabled, and no new automatic starts during guarded-build pause
+  or serious/critical thermal pressure. The cap includes manually running services
+  and unknown states; manual Start/Start All can exceed it. All builds still use
+  their existing guard policy. Starts are prioritized by oldest matching queued
+  job, and at most one automatic service starts per poll.
+- Manual Stop changes managed runners to Disabled after a successful request;
+  manual Start from Disabled changes it to Manual, or holds an On Demand runner
+  awake for one hour. Manual Restart also holds an On Demand runner awake.
+- GitHub API rate limits trigger backoff; polling is slowed dynamically to reserve
+  part of the request allowance. Truncated job/run lists, unverified registration,
+  missing telemetry or API failures defer automatic actions. Huge queues may need
+  manual Start. API permissions must include reading Actions jobs and runner details.
+- A registration heartbeat is attempted after seven days without confirmed GitHub
+  connectivity for On Demand runners (including initial unknown age). It respects
+  resource admission; long-term unavailable or Disabled runners can still expire
+  after 14 days. Existing expired registrations require repair; the monitor does
+  not silently re-register runners or manage credentials.
+- Persistent runners have a small unavoidable race between idle checks and GitHub
+  assigning a job. The monitor rechecks the workflow queue, runner and local worker
+  before shutdown, serializes management with cache cleanup, and never intentionally
+  interrupts an active job. GitHub recommends ephemeral runners for fully
+  race-resistant autoscaling. Jobs may wait during Mac sleep, logout, disconnection,
+  resource limits or API backoff. A queued self-hosted job times out after 24 hours.
+- The Automation tab reports per-runner reason, sleeping/listening/active counts,
+  current RSS and last observed idle RSS for sleeping runners (not a guarantee of
+  reclaimed physical memory), and the latest automatic action history. Policies,
+  manual holds, observed connectivity and a bounded history survive monitor
+  restart in the monitor state directory's `auto-runners.json`. A new idle
+  cooldown begins after restart. LAN access remains read-only.
