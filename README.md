@@ -293,3 +293,16 @@ are unchanged.
   manual holds, observed connectivity and a bounded history survive monitor
   restart in the monitor state directory's `auto-runners.json`. A new idle
   cooldown begins after restart. LAN access remains read-only.
+
+**Sleep / Sleep all:** available when automatic management is enabled. Sleep
+changes the selected eligible runner (or all eligible local runners) to On
+Demand, clears a manual-start hold, and requests shutdown at the next safe
+scheduler check without waiting out the normal idle cooldown. Running jobs
+and pending or active workflows are protected; the request waits for confirmed
+local/GitHub idle state and an empty workflow queue. Pending sleep requests
+survive a monitor restart, and are cleared when the runner is confirmed
+offline or when a manual Start/Stop/Restart or explicit mode change overrides
+them. The runner can wake again for matching jobs. Sleep all includes stopped
+or disabled eligible runners (returning them to On Demand); it does not affect
+remote/system runners. Unlike Stop/Stop all, Sleep does not disable future
+automatic wake-up. The controls remain read-only over LAN.
