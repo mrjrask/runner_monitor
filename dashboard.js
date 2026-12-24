@@ -362,7 +362,96 @@
     let hours = 24, lastHistory = 0, fetching = false, latest = {runners: []}, report = null, pending = false;
     const fmtTime = t => t ? new Date(t * 1000).toLocaleString() : '—';
     const dur = s => s == null || !Number.isFinite(s) ? '—' : Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
-    const views = [['jobs','Completed jobs',history],['stats','Statistics',stats],['charts','Workload charts',historical],['queue','Queue',queue],['alerts','Alerts',alerts],['hosts','Remote hosts',hosts],['storage','Storage',storage]];
+    const automation = section('Automatic runner management');
+    const autoSummary = append(automation,'p','Waiting for runner policy…','muted');
+    const autoForm = append(automation,'div',undefined,'controls');
+    const autoInputs = {};
+    for(const [key,label,kind,min,max] of [
+        ['enabled','Enable automatic management','checkbox'],
+        ['poll_seconds','Poll delay (seconds)','number',30,300],
+        ['idle_minutes','Idle cooldown (minutes)','number',1,60],
+        ['max_running','Maximum running services','number',1,100],
+        ['headroom_gib','Preferred memory headroom (GiB)','number',0,128],
+        ['memory_pressure','Respect memory pressure','checkbox']
+    ]){
+        const l=append(autoForm,'label',label+' ');
+        const input=append(l,'input');input.type=kind;input.setAttribute('aria-label',label);
+        if(kind==='number'){input.min=min;input.max=max;input.step=1;input.style.width='5em'}
+        input.oninput=()=>{autoDirty=true};autoInputs[key]=input;
+    }
+    const autoSave=append(autoForm,'button','Save automatic settings');
+    const autoNotice=append(automation,'p','','notice');autoNotice.setAttribute('role','status');
+    append(automation,'p','Manual Start holds on-demand runners for one hour; manual Stop disables automatic wake-up. Start All bypasses the automatic cap. Existing CI build limits remain unchanged.','subtle');
+    append(automation,'p','Persistent GitHub runners have a small job-assignment race during shutdown. Automatic management requires confirmed service, queue and registration state. Long-offline runners get a registration heartbeat when resources permit.','subtle');
+    const modes=[['manual','Manual'],['on_demand','On Demand'],['always_on','Always On'],['disabled','Disabled']];
+    const bulkLine=append(automation,'div',undefined,'controls');
+    const allMode=append(bulkLine,'select');allMode.setAttribute('aria-label','All runner modes');
+    for(const [value,label] of modes){const o=append(allMode,'option',label);o.value=value}
+    allMode.value='on_demand';
+    const allApply=append(bulkLine,'button','Apply mode to all eligible runners');
+    const autoRows=append(automation,'div');
+    const autoEvents=append(automation,'div');
+    let autoDirty=false,autoBusy=false;
+    async function saveAuto(body){
+        if(autoBusy||!latest.automation?.manageable)return;
+        autoBusy=true;renderAuto(latest);
+        try{
+            const data=await managementPost('/api/automation',body);
+            autoNotice.textContent=data.message||'Saved';
+            autoDirty=false;
+            await window.refreshRunnerStatus?.();
+        }catch(e){autoNotice.textContent=e.message}
+        finally{autoBusy=false;renderAuto(latest)}
+    }
+    autoSave.onclick=()=>{
+        const settings={};
+        for(const [key,input] of Object.entries(autoInputs)){
+            if(!input.checkValidity()){autoNotice.textContent='Check '+input.getAttribute('aria-label');return}
+            settings[key]=input.type==='checkbox'?input.checked:Number(input.value);
+        }
+        if(settings.enabled&&!latest.automation?.policy?.enabled&&!confirm('Enable automatic start and stop of persistent runners? Active or unverified runners are protected, but GitHub can assign a job concurrently with shutdown.'))return;
+        saveAuto({action:'settings',settings});
+    };
+    allApply.onclick=()=>{if(confirm('Apply '+allMode.options[allMode.selectedIndex].text+' to all eligible local runners?'))saveAuto({action:'mode',id:'all',mode:allMode.value})};
+    function renderAuto(data){
+        const a=data.automation||{},p=a.policy||{},rows=a.runners||{},can=!!a.manageable;
+        const managed=(data.runners||[]).filter(r=>rows[r.id]);
+        const sleeping=managed.filter(r=>rows[r.id].sleeping);
+        const idle=managed.filter(r=>r.status==='Listening');
+        const building=managed.filter(r=>r.status==='Active');
+        const estimate=sleeping.reduce((sum,r)=>sum+(rows[r.id].last_idle_rss||0),0);
+        const rss=(set)=>set.some(r=>r.ram==null)?'—':Math.round(set.reduce((n,r)=>n+r.ram,0))+' MiB';
+        autoSummary.textContent=(p.enabled&&!a.error?'Enabled':'Paused / disabled')+' · '+sleeping.length+' sleeping · '+idle.length+' listening ('+rss(idle)+') · '+building.length+' active ('+rss(building)+') · '+Math.round(estimate)+' MiB last-observed sleeping runner RSS (shared pages may overlap)'+(a.error?' · '+a.error:'');
+        for(const [key,input] of Object.entries(autoInputs)){
+            input.disabled=!can||autoBusy;
+            if(!autoDirty&&!autoBusy&&p[key]!==undefined){
+                if(input.type==='checkbox')input.checked=p[key];else input.value=p[key];
+            }
+        }
+        autoSave.disabled=allMode.disabled=allApply.disabled=!can||autoBusy;
+        // Preserve select focus through periodic updates; no implicit saves.
+        const focused=document.activeElement?.dataset?.autoId;
+        autoRows.replaceChildren();
+        for(const r of managed){
+            const m=rows[r.id],line=append(autoRows,'div',undefined,'line');line.style.cssText='padding:8px 0;border-bottom:1px solid var(--line);flex-wrap:wrap';
+            const info=append(line,'div');append(info,'strong',r.project||r.name);
+            const reason=m.reason||r.status;
+            append(info,'div',reason+(m.idle_since?' · idle since '+fmtTime(m.idle_since):'')+(m.hold_until>Date.now()/1000?' · manual hold until '+fmtTime(m.hold_until):''),'subtle');
+            const select=append(line,'select');select.dataset.autoId=r.id;select.setAttribute('aria-label','Runner mode for '+(r.project||r.name));
+            for(const [value,label] of modes){const o=append(select,'option',label);o.value=value}
+            select.value=m.mode;select.disabled=!can||autoBusy;
+            select.onchange=()=>saveAuto({action:'mode',id:r.id,mode:select.value});
+            if(focused===r.id&&!select.disabled)select.focus({preventScroll:true});
+        }
+        autoEvents.replaceChildren();append(autoEvents,'h3','Automatic action history');
+        for(const event of a.events||[]){
+            const line=append(autoEvents,'div',undefined,'line');line.style.flexWrap='wrap';
+            append(line,'span',fmtTime(event.stamp)+' · '+event.project+' · '+event.action+' · '+event.reason);
+            append(line,'small',event.result);
+        }
+        if(!(a.events||[]).length)append(autoEvents,'p','No automatic actions recorded.','muted');
+    }
+    const views = [['jobs','Completed jobs',history],['stats','Statistics',stats],['charts','Workload charts',historical],['queue','Queue',queue],['alerts','Alerts',alerts],['hosts','Remote hosts',hosts],['storage','Storage',storage],['automation','Automation',automation]];
     let selectedView = 'jobs';
     const viewButtons = new Map();
     function selectView(key) {
@@ -726,6 +815,7 @@
     window.runnerExtras = data => {
         latest = data;
         renderHardware(data);
+        renderAuto(data);
         if(selectedView==='storage')refreshStorage();
         hostList.replaceChildren();
         if (!(data.hosts || []).length) append(hostList, 'p', 'No remote SSH hosts configured.', 'muted');
