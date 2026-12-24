@@ -54,11 +54,26 @@ const {chromium} = require('playwright');
                 return route.fulfill({status:403,json:{code:'session_expired',message:'Management session expired'}});
             controlRequest=route.request().postDataJSON();
             appliedControls++;
+            if(controlRequest.action==='sleep'){
+                for(const runner of snapshot.runners){
+                    if(controlRequest.id==='all'||runner.id===controlRequest.id){
+                        runner.automation.mode='on_demand';
+                        runner.automation.sleep_requested=true;
+                        if(runner.status!=='Active'&&runner.id==='r2'){
+                            runner.status='Stopped';runner.github='Idle';
+                            runner.automation.sleeping=true;
+                        }
+                    }
+                }
+                return route.fulfill({json:{message:'Sleep requested; active jobs continue'}});
+            }
             if(serverToken){
                 for(const runner of snapshot.runners){
                     if((controlRequest.id==='all'||runner.id===controlRequest.id)&&runner.status!=='Active'){
                         runner.status=controlRequest.action==='start'?'Listening':'Stopped';
                         runner.github=controlRequest.action==='start'?'Idle':'Offline';
+                        runner.automation.sleep_requested=false;
+                        runner.automation.sleeping=false;
                     }
                 }
             }
@@ -79,6 +94,7 @@ const {chromium} = require('playwright');
         });
         snapshot.automation={policy:{enabled:false,poll_seconds:60,idle_minutes:5,max_running:2,headroom_gib:8,memory_pressure:true},
             runners:Object.fromEntries(runners.map(r=>[r.id,{mode:'manual',reason:'',sleeping:false}])),manageable:true,events:[]};
+        for(const r of runners)r.automation=snapshot.automation.runners[r.id];
         let autoRequest;
         await page.route('**/api/automation',route=>{
             assert.ok(route.request().headers()['x-runner-control']);
@@ -90,6 +106,7 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        assert.equal(await page.getByRole('button',{name:'Sleep all',exact:true}).isDisabled(),true);
         await page.getByRole('button',{name:'Automation',exact:true}).click();
         await page.getByRole('checkbox',{name:'Enable automatic management'}).check();
         page.once('dialog',dialog=>dialog.accept());
@@ -100,6 +117,23 @@ const {chromium} = require('playwright');
             page.getByLabel('Runner mode for mrjrask/apex',{exact:true}).selectOption('on_demand')]);
         assert.deepEqual(autoRequest,{action:'mode',id:'r2',mode:'on_demand'});
         await page.getByRole('button',{name:'Completed jobs',exact:true}).click();
+        await page.getByRole('button',{name:'sleep mrjrask/apex',exact:true}).waitFor();
+        page.once('dialog',dialog=>dialog.accept());
+        await page.getByRole('button',{name:'sleep mrjrask/apex',exact:true}).click();
+        await page.waitForFunction(()=>!window.runnerControlPending());
+        assert.deepEqual(controlRequest,{id:'r2',action:'sleep'});
+        assert.match(await page.locator('#runners tr').filter({hasText:'mrjrask/apex'}).innerText(),/Sleeping/);
+        assert.equal(await page.locator('#runners tr').filter({hasText:'mrjrask/apex'}).locator('td').nth(1).innerText(),'Sleeping');
+        // Restore the fixture to Listening before legacy Start/Stop regressions.
+        snapshot.runners[2].status='Listening';snapshot.runners[2].github='Idle';snapshot.runners[2].automation.sleeping=false;
+        assert.equal(await page.getByRole('button',{name:'sleep mrjrask/apex',exact:true}).isDisabled(),true);
+        page.once('dialog',dialog=>dialog.accept());
+        await page.getByRole('button',{name:'Sleep all',exact:true}).click();
+        await page.waitForFunction(()=>!window.runnerControlPending());
+        assert.deepEqual(controlRequest,{id:'all',action:'sleep'});
+        assert.equal(snapshot.runners.find(r=>r.id==='r6').status,'Active');
+        assert.equal(await page.getByRole('button',{name:'Sleep all',exact:true}).isDisabled(),true);
+        for(const runner of snapshot.runners){runner.automation.sleep_requested=false;runner.automation.sleeping=false;if(runner.status==='Stopped'){runner.status='Listening';runner.github='Idle'}}
         const temperature=page.locator('.host-metric').filter({hasText:'CPU temperature'});
         assert.match(await temperature.innerText(),/48.8 °C/);
         assert.equal(await temperature.getAttribute('title'),'macmon (CPU sensor average)');

@@ -141,6 +141,79 @@ class AutoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.configure({'action': 'settings', 'settings': {**DEFAULTS, 'max_running': True}}, [])
 
+    def test_sleep_immediately_bypasses_cooldown_and_clears_manual_hold(self):
+        r = runner(status='Listening', github='Idle')
+        self.enabled('r1')
+        self.auto.manual_action('r1', 'start', NOW)
+        self.assertIn('r1', self.auto.holds)
+        self.auto.configure({'action': 'sleep', 'id': 'r1'}, [r])
+        self.assertNotIn('r1', self.auto.holds)
+        self.assertEqual(self.auto.modes['r1'], 'on_demand')
+        self.assertTrue(AutoRunners(self.path).public([r], True)['runners']['r1']['sleep_requested'])
+        self.tick([r])
+        self.perform.assert_called_once_with(r, 'stop')
+        self.assertEqual(self.auto.events[-1]['reason'], 'Manual sleep requested')
+        self.perform.reset_mock()
+        asleep = runner(github_updated=NOW+180)
+        self.tick([asleep], NOW+180)
+        self.assertNotIn('r1', self.auto.sleep_requested)
+        self.assertTrue(self.auto.public([asleep], True)['runners']['r1']['sleeping'])
+        self.tick([runner(github_updated=NOW+181, queued=1, queue_runs=[{'id': 10}])], NOW+181)
+        self.assertEqual(self.perform.call_args.args[1], 'start')
+
+    def test_sleep_all_preserves_busy_queued_and_unverified_jobs(self):
+        self.enabled('r1', 'r2', 'r3', 'r4')
+        idle = runner('r1', status='Listening', github='Idle')
+        active = runner('r2', status='Active', github='Active')
+        queued = runner('r3', status='Listening', github='Idle', queued=1)
+        unknown = runner('r4', status='Listening', github='Idle', runner_verified=False)
+        remote = runner('remote', local=False)
+        self.auto.modes['r3'] = 'always_on'
+        result = self.auto.configure({'action': 'sleep', 'id': 'all'}, [idle,active,queued,unknown,remote])
+        self.assertIn('4 runner(s)', result['message'])
+        self.assertEqual(self.auto.sleep_requested, {'r1','r2','r3','r4'})
+        self.assertEqual(self.auto.modes['r3'], 'on_demand')
+        self.tick([idle,active,queued,unknown,remote])
+        self.perform.assert_called_once_with(idle, 'stop')
+        self.perform.reset_mock()
+        ready = runner('r2', status='Listening', github='Idle', github_updated=NOW+180)
+        self.tick([ready], NOW+180)
+        self.perform.assert_called_once_with(ready, 'stop')
+
+    def test_successful_auto_stop_displays_sleeping_before_github_offline(self):
+        self.enabled('r1')
+        live = runner(status='Listening', github='Idle')
+        self.auto.configure({'action': 'sleep', 'id': 'r1'}, [live])
+        self.tick([live])
+        stopped = runner(github='Idle')
+        self.assertTrue(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([live], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([runner(github='Active')], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([runner(github='Idle', github_error='timeout')], True)['runners']['r1']['sleeping'])
+        # The prior release recorded project instead of runner ID.
+        self.auto.events[-1].pop('runner')
+        self.assertTrue(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.auto.events.append({'runner': 'r1', 'project': stopped['project'], 'action': 'start', 'result': 'Requested'})
+        self.assertFalse(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.auto.manual_action('r1', 'stop', now=NOW)
+        self.assertFalse(self.auto.public([runner()], True)['runners']['r1']['sleeping'])
+
+    def test_sleep_request_can_be_cancelled_and_requires_enabled_automation(self):
+        r = runner()
+        with self.assertRaisesRegex(ValueError, 'Enable automatic management'):
+            self.auto.configure({'action': 'sleep', 'id': 'r1'}, [r])
+        self.enabled('r1')
+        self.auto.configure({'action': 'sleep', 'id': 'r1'}, [r])
+        self.auto.manual_action('r1', 'start', NOW)
+        self.assertNotIn('r1', self.auto.sleep_requested)
+        self.auto.configure({'action': 'sleep', 'id': 'r1'}, [r])
+        self.auto.configure({'action': 'mode', 'id': 'r1', 'mode': 'manual'}, [r])
+        self.assertNotIn('r1', AutoRunners(self.path).sleep_requested)
+        monitor = rm.Monitor.__new__(rm.Monitor)
+        monitor.auto_action = Mock(return_value={'message': 'Sleep requested'})
+        self.assertEqual(monitor.control('all', 'sleep'), 'Sleep requested')
+        monitor.auto_action.assert_called_once_with({'action': 'sleep', 'id': 'all'})
+
     def test_disabled_and_manual_never_start(self):
         self.enabled('r1')
         self.auto.modes['r1'] = 'disabled'
