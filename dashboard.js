@@ -381,7 +381,7 @@
     }
     const autoSave=append(autoForm,'button','Save automatic settings');
     const autoNotice=append(automation,'p','','notice');autoNotice.setAttribute('role','status');
-    append(automation,'p','Manual Start holds on-demand runners for one hour; manual Stop disables automatic wake-up. Start All bypasses the automatic cap. Existing CI build limits remain unchanged.','subtle');
+    append(automation,'p','Manual Start holds on-demand runners for one hour; Sleep enters On Demand and bypasses the idle cooldown when safe; Stop disables automatic wake-up. Start All bypasses the automatic cap. Existing CI build limits remain unchanged.','subtle');
     append(automation,'p','Persistent GitHub runners have a small job-assignment race during shutdown. Automatic management requires confirmed service, queue and registration state. Long-offline runners get a registration heartbeat when resources permit.','subtle');
     const modes=[['manual','Manual'],['on_demand','On Demand'],['always_on','Always On'],['disabled','Disabled']];
     const bulkLine=append(automation,'div',undefined,'controls');
@@ -435,7 +435,7 @@
         for(const r of managed){
             const m=rows[r.id],line=append(autoRows,'div',undefined,'line');line.style.cssText='padding:8px 0;border-bottom:1px solid var(--line);flex-wrap:wrap';
             const info=append(line,'div');append(info,'strong',r.project||r.name);
-            const reason=m.reason||r.status;
+            const reason=(m.sleep_requested?'Sleep requested · ':'')+(m.reason||r.status);
             append(info,'div',reason+(m.idle_since?' · idle since '+fmtTime(m.idle_since):'')+(m.hold_until>Date.now()/1000?' · manual hold until '+fmtTime(m.hold_until):''),'subtle');
             const select=append(line,'select');select.dataset.autoId=r.id;select.setAttribute('aria-label','Runner mode for '+(r.project||r.name));
             for(const [value,label] of modes){const o=append(select,'option',label);o.value=value}
@@ -739,7 +739,8 @@
     async function control(r, action) {
         const bulk=r===null, target=bulk?'all local runner services':(r.display_name||r.name);
         if (pending) return;
-        if (action!=='start' && !confirm(action.toUpperCase()+' '+target+'? Active or unknown jobs are skipped. A job may arrive concurrently; stopped services stay disabled until started.')) return;
+        if (action==='sleep' && !confirm('Sleep '+target+'? Switch eligible runners to On Demand, clear manual holds and sleep at the next safe idle check. Active and queued jobs continue; future matching jobs can wake them.')) return;
+        if (!['start','sleep'].includes(action) && !confirm(action.toUpperCase()+' '+target+'? Active or unknown jobs are skipped. A job may arrive concurrently; stopped services stay disabled until started.')) return;
         if (action==='start' && bulk && !confirm('Start all manageable local runner services?')) return;
         pending=true;
         notice.textContent='Requesting '+action+' for '+target+'…';
@@ -756,14 +757,18 @@
     }
     window.runnerControlPending=()=>pending;
     window.runnerBulkControl=action=>control(null,action);
-    window.runnerControls=(parent,r,compact=false)=>{
+    window.runnerControls=(parent,r,compact=false,automation=latest.automation)=>{
         const group=append(parent,'div',undefined,'controls');
-        if(compact)group.style.cssText='margin:0;flex-wrap:nowrap';
-        for(const action of (compact?['start','stop']:['start','stop','restart'])){
+        if(compact)group.style.cssText='margin:0;flex-wrap:wrap';
+        for(const action of (compact?['start','stop','sleep']:['start','stop','sleep','restart'])){
             const b=append(group,'button',action[0].toUpperCase()+action.slice(1));
             b.dataset.focusKey='control-'+r.id+'-'+action+(compact?'-row':'');
             if(compact)b.setAttribute('aria-label',action+' '+(r.project||r.name));
-            b.disabled=pending||(action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github!=='Idle');
+            b.disabled=pending||(action==='sleep'?
+                !automation?.manageable||!automation?.policy?.enabled||!!automation?.error||!r.automation||
+                !!r.automation.sleep_requested||(r.automation.sleeping&&r.automation.mode==='on_demand'):
+                action==='start'?r.status!=='Stopped':r.status!=='Listening'||r.github!=='Idle');
+            if(action==='sleep') b.title='Sleep when safe; automatic wake-up stays enabled';
             b.onclick=()=>control(r,action);
         }
     };
