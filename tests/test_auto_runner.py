@@ -180,6 +180,22 @@ class AutoTests(unittest.TestCase):
         self.tick([ready], NOW+180)
         self.perform.assert_called_once_with(ready, 'stop')
 
+    def test_successful_auto_stop_displays_sleeping_before_github_offline(self):
+        self.enabled('r1')
+        live = runner(status='Listening', github='Idle')
+        self.auto.configure({'action': 'sleep', 'id': 'r1'}, [live])
+        self.tick([live])
+        stopped = runner(github='Idle')
+        self.assertTrue(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([live], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([runner(github='Active')], True)['runners']['r1']['sleeping'])
+        self.assertFalse(self.auto.public([runner(github='Idle', github_error='timeout')], True)['runners']['r1']['sleeping'])
+        # The prior release recorded project instead of runner ID.
+        self.auto.events[-1].pop('runner')
+        self.assertTrue(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.auto.events.append({'runner': 'r1', 'project': stopped['project'], 'action': 'start', 'result': 'Requested'})
+        self.assertFalse(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+
     def test_sleep_request_can_be_cancelled_and_requires_enabled_automation(self):
         r = runner()
         with self.assertRaisesRegex(ValueError, 'Enable automatic management'):
