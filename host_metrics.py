@@ -88,6 +88,7 @@ def mac_metrics():
              for line in vm.splitlines() if line.startswith(label + ":")]
     used = sum(pages) * size if size and len(pages) == 3 and None not in pages else None
     pressure = output("/usr/bin/memory_pressure", "-Q")
+    pressure_level = number(r"^(\d+)", output("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"))
     thermal = output("/usr/bin/pmset", "-g", "therm")
     speed = number(r"CPU_Speed_Limit\s*=\s*(\d+)", thermal)
     if speed is not None and not 0 <= speed <= 100:
@@ -98,6 +99,7 @@ def mac_metrics():
             "memory_total_gib": round(total / GIB, 1) if total else None,
             "memory_used_gib": round(used / GIB, 1) if used is not None else None,
             "memory_free_percent": number(r"System-wide memory free percentage:\s*(\d+)%", pressure),
+            "memory_pressure_level": pressure_level if pressure_level in (1, 2, 4) else None,
             "temperature_c": temp, "temperature_source": temp_source,
             "thermal_state": state, "thermal_speed_limit_percent": speed,
             "uptime_seconds": max(0, int(time.time() - boot)) if boot else None}
