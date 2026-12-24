@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from monitor_features import HISTORY_RANGES, History, manage_agent, notify_mac, remote_snapshot, runner_id, summary
 from host_metrics import host_metrics
+from auto_runner import AutoRunners, resource_block
 from ci_guard import max_workers, worker_count
 from storage_manager import Storage, DEFAULTS, save_policy, settings
 
@@ -252,16 +253,18 @@ RUN_FIELDS = ('id', 'name', 'display_title', 'created_at', 'html_url', 'status',
 
 def workflow_queue(get, project):
     """Read all relevant pending states, plus active runs for explicit cancellation."""
-    out = {'queued': 0, 'queue_runs': [], 'active_runs': []}
+    out = {'queued': 0, 'queue_runs': [], 'active_runs': [], 'active_count': None}
     errors = []
     for status in (*QUEUE_STATUSES, 'in_progress'):
         page, error = get(f'repos/{project}/actions/runs?status={status}&per_page=30')
-        if not isinstance(page, dict) or type(page.get('total_count')) is not int:
+        if not isinstance(page, dict) or type(page.get('total_count')) is not int or not isinstance(page.get('workflow_runs'), list):
             errors.append(error or 'Unexpected workflow API response')
             if status != 'in_progress':
                 out['queued'] = None
             continue
         key = 'active_runs' if status == 'in_progress' else 'queue_runs'
+        if status == 'in_progress':
+            out['active_count'] = page['total_count']
         if status != 'in_progress' and out['queued'] is not None:
             out['queued'] += page['total_count']
         # Some runs transition between status queries. Dedupe displayed IDs.
@@ -346,6 +349,11 @@ def gh_data(config, cache, gh):
     out = {'github': 'Unavailable'}
     if isinstance(runner, dict) and runner.get('status') in ('online', 'offline'):
         out['github'] = ('Active' if runner.get('busy') else 'Idle') if runner['status'] == 'online' else 'Offline'
+        out['runner_verified'] = (rid.isdigit() and str(runner.get('id')) == rid
+                                  and runner.get('name') == name and type(runner.get('busy')) is bool)
+        labels = runner.get('labels')
+        out['runner_labels'] = [item['name'] for item in labels if isinstance(item, dict)
+                                and isinstance(item.get('name'), str)] if isinstance(labels, list) else []
     else:
         out['github_error'] = error or 'Unexpected runner API response'
     # Queue permissions differ from runner administration permissions. Fetch
@@ -528,6 +536,7 @@ class Monitor:
         self.metrics = {}
         self.history = History(args.state / 'history.sqlite3')
         self.storage = Storage(args.state / 'storage.sqlite3', POLICY_FILE, self.storage_idle, self.control_lock)
+        self.auto = AutoRunners(args.state / 'auto-runners.json')
 
     def local_loop(self):
         while not self.stop.is_set():
@@ -545,7 +554,12 @@ class Monitor:
                         runners.extend(dict(r) for r in remote['runners'])
                     for r in runners:
                         r.update(self.api.get(r['id'], {}))
+                    automation = self.auto.public(runners, bool(self.args.manage and self.gh and platform.system() == 'Darwin'))
+                    for r in runners:
+                        if r['id'] in automation['runners']:
+                            r['automation'] = automation['runners'][r['id']]
                     self.snapshot = {**local, 'runners': runners, 'hosts': hosts,
+                                     'automation': automation,
                                      'github_enabled': bool(self.gh), 'github_requested': self.args.github,
                                      'host_metrics': self.metrics,
                                      'storage_policy': settings(POLICY_FILE),
@@ -638,6 +652,7 @@ class Monitor:
         while not self.stop.is_set():
             self.api_wake.clear()
             cache, new = {}, {}
+            rate_limited = False
             with self.lock:
                 runners = list(self.local) + [r for remote in self.remotes.values() for r in remote['runners']]
             for r in runners:
@@ -647,13 +662,88 @@ class Monitor:
                     data = gh_data({'gitHubUrl': r['scope'], 'agentId': r.get('runner_id'),
                                     'agentName': r['name']}, cache, self.gh)
                     new[r['id']] = {**data, 'github_updated': time.time()}
+                    if any('rate limit' in str(data.get(key, '')).lower() for key in ('github_error', 'queue_error')):
+                        rate_limited = True
+                        break
                 except Exception:
                     new[r['id']] = {'github': 'Unavailable', 'github_error': 'Unexpected GitHub polling error',
                                     'github_updated': time.time()}
             with self.lock:
                 self.api = new
             self.local_wake.set()
-            self.api_wake.wait(60)
+            if not rate_limited and self.args.manage and platform.system() == 'Darwin' and not self.stop.is_set():
+                if self.control_lock.acquire(blocking=False):
+                    try:
+                        with self.lock:
+                            local = [{**r, **new.get(r['id'], {})} for r in self.local]
+                            metrics = dict(self.metrics)
+                            updated = self.snapshot.get('updated') or 0
+                        if time.time() - updated <= 60:
+                            def get(endpoint):
+                                if endpoint not in cache:
+                                    cache[endpoint] = github_api(self.gh, endpoint)
+                                return cache[endpoint]
+                            self.auto.tick(local, metrics, get, self.auto_control, pause_path().is_file())
+                    except Exception as exc:
+                        self.auto.error = 'Automatic management suspended: ' + type(exc).__name__
+                    finally:
+                        self.control_lock.release()
+                        self.local_wake.set()
+            # Leave budget for job-detail lookups, other GitHub clients and retries.
+            # Count cached requests, including job lookups, with a conservative 3k/h ceiling.
+            delay = self.auto.policy['poll_seconds'] if self.auto.policy['enabled'] else 60
+            delay = max(delay, (len(cache) * 3600 + 2999) // 3000)
+            if rate_limited or any('rate limit' in str(error or '').lower() for _, error in cache.values()):
+                self.auto.reasons.update({r['id']: 'GitHub API rate limit; backing off' for r in runners})
+                self.stop.wait(300)
+            else:
+                self.api_wake.wait(delay)
+
+    def auto_action(self, data):
+        if not self.args.manage or not self.gh or platform.system() != 'Darwin':
+            raise ValueError('Automatic management requires macOS, GitHub integration and management')
+        if not self.control_lock.acquire(blocking=False):
+            raise ValueError('Another service or cleanup operation is in progress; retry shortly')
+        try:
+            with self.lock:
+                runners = list(self.local)
+            return self.auto.configure(data, runners)
+        finally:
+            self.control_lock.release()
+            self.local_wake.set()
+            self.api_wake.set()
+
+    def auto_control(self, runner, action):
+        # Called only under the same lock as manual management and storage cleanup.
+        if self.stop.is_set():
+            raise ValueError('Monitor stopping')
+        root = Path(runner['path'])
+        info = discover(self.args.root).get(root)
+        if not info or info.get('system') or info.get('plist') != str(HOME / 'Library/LaunchAgents' / (str(info.get('label')) + '.plist')):
+            raise ValueError('Runner service changed')
+        config = read_json(root / '.runner')
+        _, project, scoped = project_identity(root, info, config, self.args.projects)
+        rid = str(config_value(config, 'agentId', ''))
+        if not scoped or project != runner['project'] or rid != str(runner['runner_id']) or not rid.isdigit():
+            raise ValueError('Runner registration changed')
+        if action == 'stop':
+            queue = workflow_queue(lambda endpoint: github_api(self.gh, endpoint), project)
+            if queue.get('queue_error') or queue.get('queued') != 0 or queue.get('active_count') != 0:
+                raise ValueError('Workflow pending, active or unverified; not stopping')
+        else:
+            with self.lock:
+                metrics = dict(self.metrics)
+            block = resource_block(metrics, self.auto.policy, time.time(), pause_path().is_file())
+            if block:
+                raise ValueError(block)
+            data, error = github_api(self.gh, f'repos/{project}/actions/runners/{rid}')
+            if error or not isinstance(data, dict) or str(data.get('id')) != rid or data.get('name') != config_value(config, 'agentName') or data.get('status') != 'offline' or data.get('busy') is not False:
+                raise ValueError('GitHub registration or offline state changed')
+        return self._control_one(root, info, action)
+
+    def manual_auto_override(self, root, action):
+        if hasattr(self, 'auto'):
+            self.auto.manual_action(runner_id(socket.gethostname(), str(root)), action)
 
     def queue_projects(self):
         # Only repository-scoped, locally registered projects may be mutated.
@@ -781,13 +871,16 @@ class Monitor:
                     _, project, _ = project_identity(root, info, config, self.args.projects)
                     try:
                         result = self._control_one(root, info, action)
+                        self.manual_auto_override(root, action)
                     except (ValueError, RuntimeError, OSError) as exc:
                         result = 'Skipped/failed: ' + str(exc)
                     results.append(project + ': ' + result)
                 return '; '.join(results) if results else 'No manageable local runner services'
             for root, info in discovered.items():
                 if runner_id(socket.gethostname(), str(root)) == key:
-                    return self._control_one(root, info, action)
+                    result = self._control_one(root, info, action)
+                    self.manual_auto_override(root, action)
+                    return result
             raise ValueError('Unknown local runner')
         finally:
             self.control_lock.release()
@@ -821,7 +914,8 @@ const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=docume
 let paused=false,lastData=null,selectedRunner=null;
 $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
 const recent=r=>(r.history||[])[0];
-const attention=r=>!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
+const attention=r=>(!r.automation?.sleeping&&(!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)))||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
+const localState=r=>r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
 const priority=r=>r.status==='Active'?0:attention(r)?1:2;
 const titleFor=r=>r.project||r.scope||r.display_name||r.name||'Unknown project';
 function filteredRunners(data){
@@ -884,9 +978,9 @@ function renderMobile(rs){
     if(!rs.length){add(parent,'p','No runners match the current filters.','muted');return}
     for(const r of rs){
         const card=add(parent,'article',undefined,'mobile-card '+(r.status==='Active'?'active-row':attention(r)?'problem-row':''));
-        add(card,'h3',titleFor(r));add(card,'span',r.display_name||r.name,'secondary');
+        add(card,'h3',titleFor(r));add(card,'span',r.display_name||r.name,'secondary');if(r.automation)add(card,'span',r.automation.mode.replaceAll('_',' ')+' · '+r.automation.reason,'secondary');
         const states=add(card,'div',undefined,'mobile-status');
-        add(states,'span','Local: '+(r.status||'Unknown'),'status '+(r.status||'Unknown'));
+        add(states,'span','Local: '+localState(r),'status '+(r.automation?.sleeping?'Listening':r.status||'Unknown'));
         add(states,'span','GitHub: '+(r.github||'—'),r.github?'status '+r.github:'muted');
         if(r.github_error||r.queue_error)add(card,'p',[r.github_error,r.queue_error].filter(Boolean).join(' · '),'warning');
         if(r.job||r.status==='Active'){const job=add(card,'div',undefined,'mobile-job');add(job,'strong',r.job?.name||'Active worker');if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r)}
@@ -909,8 +1003,8 @@ function renderTable(d){
     $('stop-all').disabled=!managed.some(r=>r.status==='Listening'&&r.github==='Idle')||!!window.runnerControlPending?.();
     for(const r of rs){
         const tr=add(parent,'tr',undefined,r.status==='Active'?'active-row':attention(r)?'problem-row':'');
-        const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');
-        add(add(tr,'td'),'span',r.status||'Unknown','status '+(r.status||'Unknown'));
+        const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');if(r.automation)add(project,'span',r.automation.mode.replaceAll('_',' ')+' · '+r.automation.reason,'secondary');
+        add(add(tr,'td'),'span',localState(r),'status '+(r.automation?.sleeping?'Listening':r.status||'Unknown'));
         const gh=add(tr,'td');add(gh,'span',r.github||'—',r.github?'status '+r.github:'muted');if(r.github_error||r.queue_error)gh.title=[r.github_error,r.queue_error].filter(Boolean).join('\n');
         const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r);
         add(tr,'td',r.cpu==null?'—':fmt(r.cpu),'number');add(tr,'td',fmt(r.ram),'number');add(tr,'td',fmt(r.queued),'number');
@@ -1041,7 +1135,8 @@ def read_only_snapshot(snapshot):
     return {**snapshot, 'access_mode': 'lan',
             'runners': [{**runner, 'manageable': False} for runner in snapshot.get('runners', [])],
             'ci_policy': {**snapshot.get('ci_policy', {}), 'manageable': False},
-            'queue_policy': {**snapshot.get('queue_policy', {}), 'manageable': False}}
+            'queue_policy': {**snapshot.get('queue_policy', {}), 'manageable': False},
+            'automation': {**snapshot.get('automation', {}), 'manageable': False}}
 
 
 def make_handler(monitor, port, token, metrics_only=False, lan=False):
@@ -1112,7 +1207,7 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage', '/api/queue'):
+            if metrics_only or self.mode() != 'local' or self.path not in ('/api/control', '/api/ci-policy', '/api/storage', '/api/queue', '/api/automation'):
                 self.respond({'message': 'Management is available only from the localhost dashboard'}, 403)
                 return
             origin = self.headers.get('Origin')
@@ -1132,7 +1227,9 @@ def make_handler(monitor, port, token, metrics_only=False, lan=False):
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('Invalid body')
-                if self.path == '/api/queue':
+                if self.path == '/api/automation':
+                    self.respond(monitor.auto_action(data))
+                elif self.path == '/api/queue':
                     self.respond(monitor.queue_action(data))
                 elif self.path == '/api/storage':
                     self.respond(monitor.storage_action(data))
