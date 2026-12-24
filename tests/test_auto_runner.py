@@ -195,6 +195,8 @@ class AutoTests(unittest.TestCase):
         self.assertTrue(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
         self.auto.events.append({'runner': 'r1', 'project': stopped['project'], 'action': 'start', 'result': 'Requested'})
         self.assertFalse(self.auto.public([stopped], True)['runners']['r1']['sleeping'])
+        self.auto.manual_action('r1', 'stop', now=NOW)
+        self.assertFalse(self.auto.public([runner()], True)['runners']['r1']['sleeping'])
 
     def test_sleep_request_can_be_cancelled_and_requires_enabled_automation(self):
         r = runner()
