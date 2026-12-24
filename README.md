@@ -306,3 +306,5 @@ them. The runner can wake again for matching jobs. Sleep all includes stopped
 or disabled eligible runners (returning them to On Demand); it does not affect
 remote/system runners. Unlike Stop/Stop all, Sleep does not disable future
 automatic wake-up. The controls remain read-only over LAN.
+
+A verified local shutdown requested by automation is displayed as **Sleeping** even while GitHub still reports Idle; the GitHub column continues to show the actual last reported status. A running or busy runner is never labelled Sleeping.
