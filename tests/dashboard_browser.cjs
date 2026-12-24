@@ -77,9 +77,29 @@ const {chromium} = require('playwright');
             snapshot.ci_policy.workers=saved;
             return route.fulfill({json:{workers:saved,message:'Applies to the next guarded build'}});
         });
+        snapshot.automation={policy:{enabled:false,poll_seconds:60,idle_minutes:5,max_running:2,headroom_gib:8,memory_pressure:true},
+            runners:Object.fromEntries(runners.map(r=>[r.id,{mode:'manual',reason:'',sleeping:false}])),manageable:true,events:[]};
+        let autoRequest;
+        await page.route('**/api/automation',route=>{
+            assert.ok(route.request().headers()['x-runner-control']);
+            autoRequest=route.request().postDataJSON();
+            if(autoRequest.action==='settings')snapshot.automation.policy=autoRequest.settings;
+            if(autoRequest.action==='mode')snapshot.automation.runners[autoRequest.id].mode=autoRequest.mode;
+            return route.fulfill({json:{message:'Automatic runner settings saved'}});
+        });
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        await page.getByRole('button',{name:'Automation',exact:true}).click();
+        await page.getByRole('checkbox',{name:'Enable automatic management'}).check();
+        page.once('dialog',dialog=>dialog.accept());
+        await page.getByRole('button',{name:'Save automatic settings'}).click();
+        await page.getByText('Automatic runner settings saved',{exact:true}).waitFor();
+        assert.equal(autoRequest.settings.enabled,true);
+        await Promise.all([page.waitForResponse(response=>response.url().endsWith('/api/automation')),
+            page.getByLabel('Runner mode for mrjrask/apex',{exact:true}).selectOption('on_demand')]);
+        assert.deepEqual(autoRequest,{action:'mode',id:'r2',mode:'on_demand'});
+        await page.getByRole('button',{name:'Completed jobs',exact:true}).click();
         const temperature=page.locator('.host-metric').filter({hasText:'CPU temperature'});
         assert.match(await temperature.innerText(),/48.8 °C/);
         assert.equal(await temperature.getAttribute('title'),'macmon (CPU sensor average)');
