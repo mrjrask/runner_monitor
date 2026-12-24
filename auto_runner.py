@@ -104,6 +104,7 @@ class AutoRunners:
         self.modes = {}
         self.last_online = {}
         self.holds = {}
+        self.sleep_requested = set()
         self.events = []
         self.idle_since = {}
         self.last_rss = {}
@@ -117,6 +118,7 @@ class AutoRunners:
                 self.modes = {k: v for k, v in raw['modes'].items() if v in MODES}
                 self.last_online = {k: v for k, v in raw.get('last_online', {}).items() if type(v) in (int, float)}
                 self.holds = {k: v for k, v in raw.get('holds', {}).items() if type(v) in (int, float)}
+                self.sleep_requested = {k for k in raw.get('sleep_requested', []) if isinstance(k, str) and self.modes.get(k) == 'on_demand'}
                 self.events = raw.get('events', [])[-100:]
                 self.last_rss = raw.get('last_rss', {})
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -129,7 +131,8 @@ class AutoRunners:
         try:
             with os.fdopen(fd, 'w') as f:
                 json.dump({'policy': self.policy, 'modes': self.modes, 'last_online': self.last_online,
-                           'holds': self.holds, 'events': self.events[-100:], 'last_rss': self.last_rss}, f, allow_nan=False)
+                           'holds': self.holds, 'sleep_requested': sorted(self.sleep_requested),
+                           'events': self.events[-100:], 'last_rss': self.last_rss}, f, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(name, self.path)
@@ -142,8 +145,11 @@ class AutoRunners:
             self.policy = validated(data.get('settings'))
             self.error = ''
             self.idle_since.clear()
-        elif data.get('action') == 'mode':
-            mode, key = data.get('mode'), data.get('id')
+        elif data.get('action') in ('mode', 'sleep'):
+            sleep = data['action'] == 'sleep'
+            if sleep and (not self.policy['enabled'] or self.error):
+                raise ValueError('Enable automatic management before requesting Sleep')
+            mode, key = ('on_demand' if sleep else data.get('mode')), data.get('id')
             if mode not in MODES:
                 raise ValueError('Invalid runner mode')
             keys = [r['id'] for r in runners if eligible(r) and (key == 'all' or key == r['id'])]
@@ -153,6 +159,11 @@ class AutoRunners:
                 self.modes[key] = mode
                 self.holds.pop(key, None)
                 self.idle_since.pop(key, None)
+                if sleep:
+                    self.sleep_requested.add(key)
+                    self.reasons[key] = 'Sleep requested; waiting for safe idle state'
+                else:
+                    self.sleep_requested.discard(key)
         else:
             raise ValueError('Unknown automatic runner operation')
         try:
@@ -161,6 +172,8 @@ class AutoRunners:
             self.policy['enabled'] = False
             self.error = 'Could not persist automatic runner settings; automation disabled'
             raise
+        if data.get('action') == 'sleep':
+            return {'message': f'Sleep requested for {len(keys)} runner(s); active and queued jobs continue. Automatic wake-up remains enabled.'}
         return {'message': 'Automatic runner settings saved'}
 
     def manual_action(self, key, action, now=None):
@@ -176,6 +189,7 @@ class AutoRunners:
             if self.modes[key] == 'on_demand':
                 self.holds[key] = now + HOLD_SECONDS
         self.idle_since.pop(key, None)
+        self.sleep_requested.discard(key)
         self.save()
 
     def public(self, runners, manageable, now=None):
@@ -187,6 +201,7 @@ class AutoRunners:
                 mode = self.modes.get(key, 'manual')
                 rows[key] = {'mode': mode, 'reason': self.reasons.get(key, ''),
                              'hold_until': self.holds.get(key), 'idle_since': self.idle_since.get(key),
+                             'sleep_requested': key in self.sleep_requested,
                              'sleeping': self.policy['enabled'] and not self.error and mode in ('on_demand', 'disabled') and r.get('status') == 'Stopped' and r.get('github') == 'Offline' and not r.get('github_error'),
                              'last_idle_rss': self.last_rss.get(key)}
         return {'policy': dict(self.policy), 'runners': rows, 'manageable': manageable,
@@ -238,8 +253,9 @@ class AutoRunners:
                 else:
                     since = self.idle_since.setdefault(key, now)
                     self.reasons[key] = 'Idle cooldown'
-                    if now - since >= self.policy['idle_minutes'] * 60:
-                        self._action(r, 'stop', 'Idle cooldown complete', perform, now)
+                    requested = key in self.sleep_requested
+                    if requested or now - since >= self.policy['idle_minutes'] * 60:
+                        self._action(r, 'stop', 'Manual sleep requested' if requested else 'Idle cooldown complete', perform, now)
                         dirty = True
                         # Count slot as occupied until next observed snapshot.
                 continue
@@ -247,6 +263,9 @@ class AutoRunners:
             if status != 'Stopped' or github != 'Offline':
                 self.reasons[key] = 'Waiting for confirmed runner state'
                 continue
+            if key in self.sleep_requested:
+                self.sleep_requested.discard(key)
+                dirty = True
             if mode == 'disabled':
                 self.reasons[key] = 'Disabled by user'
                 continue
