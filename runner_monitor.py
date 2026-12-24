@@ -852,6 +852,8 @@ class Monitor:
         return manage_agent(info, action, False)
 
     def control(self, key, action):
+        if action == 'sleep':
+            return self.auto_action({'action': 'sleep', 'id': key})['message']
         if not self.args.manage or platform.system() != 'Darwin':
             raise ValueError('Runner management is disabled')
         if action not in ('start', 'stop', 'restart'):
@@ -899,14 +901,14 @@ body{font-size:14px}h1{font-size:22px}header{margin-bottom:10px;gap:8px}header>d
 button,input,select{min-height:44px;font-size:16px}button{font-size:14px}
 .summary{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.tile{padding:8px;min-width:0}.tile .muted{font-size:11px;line-height:1.3}.big{font-size:20px;overflow-wrap:anywhere}
 .overview{grid-template-columns:1fr}.overview .extension{min-width:0}.host-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
-.table-toolbar{align-items:stretch;padding:12px}.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}.filters input{grid-column:1/-1;width:100%}.filters select{width:100%;min-width:0}
+.table-toolbar{align-items:stretch;padding:12px}.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}.filters input{grid-column:1/-1;width:100%}.filters select{width:100%;min-width:0}
 .runner-table{display:none}.mobile-runners{display:grid;gap:8px;padding:0 10px 10px}.mobile-card{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:12px;min-width:0}.mobile-card.active-row{border-left:3px solid var(--green)}.mobile-card.problem-row{border-left:3px solid var(--red)}.mobile-card h3{color:var(--text);font-size:16px;margin:0;overflow-wrap:anywhere}.mobile-card .secondary{display:block;color:var(--muted);font-size:12px;overflow-wrap:anywhere}.mobile-status{display:flex;flex-wrap:wrap;gap:6px 12px;margin:8px 0}.mobile-status .status{white-space:normal}.mobile-job{margin:8px 0;overflow-wrap:anywhere}.mobile-card .job-progress{max-width:none}.mobile-card progress{height:8px}.mobile-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0}.mobile-metrics strong{display:block;font-size:16px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.mobile-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.mobile-actions>button{flex:1;min-width:100px}.mobile-actions .detail-toggle{font-size:14px}.detail-panel{padding:10px}.detail-grid{grid-template-columns:minmax(0,1fr)}.ext-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.ext-tabs button{white-space:normal;overflow-wrap:anywhere}.extension{min-width:0}.extension .line{flex-wrap:wrap}.guard-header .guard-detail{flex-basis:100%}
 }
 </style></head><body><main><header><div><h1>Actions Runner Monitor</h1><div class="muted" id="host">Local runner dashboard</div></div><div><button id="pause">Pause refresh</button> <small id="updated">Connecting…</small></div></header>
 <section id="summary" class="summary" aria-label="Runner totals"></section>
 <section id="overview" class="overview" aria-label="Host resources and CI settings"></section>
 <div id="message" class="warning" role="status"></div>
-<section class="panel" aria-label="Runners"><div class="table-toolbar"><div><h2>Runners <small id="runner-count"></small></h2></div><div class="filters"><button id="start-all" type="button">Start all</button><button id="stop-all" type="button">Stop all</button><input id="runner-search" type="search" placeholder="Find a runner…" aria-label="Find a runner"><select id="runner-filter" aria-label="Filter runners"><option value="all">All statuses</option><option value="active">Active</option><option value="idle">Listening</option><option value="attention">Needs attention</option></select><select id="runner-sort" aria-label="Sort runners"><option value="attention">Active / issues first</option><option value="name">Project A–Z</option><option value="cpu">Highest CPU</option><option value="ram">Highest memory</option></select></div></div>
+<section class="panel" aria-label="Runners"><div class="table-toolbar"><div><h2>Runners <small id="runner-count"></small></h2></div><div class="filters"><button id="start-all" type="button">Start all</button><button id="stop-all" type="button">Stop all</button><button id="sleep-all" type="button" disabled>Sleep all</button><input id="runner-search" type="search" placeholder="Find a runner…" aria-label="Find a runner"><select id="runner-filter" aria-label="Filter runners"><option value="all">All statuses</option><option value="active">Active</option><option value="idle">Listening</option><option value="attention">Needs attention</option></select><select id="runner-sort" aria-label="Sort runners"><option value="attention">Active / issues first</option><option value="name">Project A–Z</option><option value="cpu">Highest CPU</option><option value="ram">Highest memory</option></select></div></div>
 <div class="table-wrap"><table class="runner-table"><thead><tr><th scope="col">Project / runner</th><th scope="col">Local</th><th scope="col">GitHub</th><th scope="col">Current job</th><th scope="col" class="number">CPU %</th><th scope="col" class="number">RSS MB</th><th scope="col" class="number">Queued</th><th scope="col">Last result</th><th scope="col">Service</th><th scope="col">Details</th></tr></thead><tbody id="runners"><tr><td colspan="10" class="empty">Connecting…</td></tr></tbody></table></div><div id="mobile-runners" class="mobile-runners" aria-label="Runner cards"></div><div id="runner-detail" class="detail-panel" hidden></div></section>
 <nav id="extension-tabs" class="ext-tabs" aria-label="Additional monitoring views"></nav><section id="extensions"></section>
 <div class="foot">CPU is summed process CPU (% of one core); RSS may include shared pages. Queues are repository-wide workflow counts, not runner assignments. History is locally observed, not all GitHub runs. Listening does not guarantee GitHub connectivity. Localhost management · optional read-only LAN access.</div></main><script>
@@ -945,7 +947,7 @@ function renderDetails(data,visible){
     const jobs=add(grid,'section');add(jobs,'h3','Current job');
     add(jobs,'div',r.job?r.job.name:r.status==='Active'?'Active worker · name unavailable':'No active worker');
     if(r.job)add(jobs,'div',(r.job.project||'Unknown project')+' · '+duration(Date.now()/1000-r.job.started)+' elapsed','path');showProgress(jobs,r);
-    add(jobs,'h3','Management');if(!r.manageable)add(jobs,'div','Management unavailable','muted');else if(window.runnerControls)window.runnerControls(jobs,r);
+    add(jobs,'h3','Management');if(!r.manageable)add(jobs,'div','Management unavailable','muted');else if(window.runnerControls)window.runnerControls(jobs,r,false,data.automation);
     const history=add(grid,'section');add(history,'h3','Recent completed jobs');const list=add(history,'div',undefined,'history');
     if(!(r.history||[]).length)add(list,'div','No observed completions yet.','muted');
     for(const j of r.history||[]){const e=add(list,'div',undefined,'entry');add(e,'strong',j.name);add(e,'span',j.result,j.result);add(e,'small',(j.project||titleFor(r))+' · '+clock(j.finished)+' · '+duration(j.duration))}
@@ -973,12 +975,12 @@ function showProgress(parent,r){
     bar.setAttribute('aria-label',label);
     add(box,'span',label,'secondary');
 }
-function renderMobile(rs){
+function renderMobile(rs,automation){
     const parent=$('mobile-runners');parent.replaceChildren();
     if(!rs.length){add(parent,'p','No runners match the current filters.','muted');return}
     for(const r of rs){
         const card=add(parent,'article',undefined,'mobile-card '+(r.status==='Active'?'active-row':attention(r)?'problem-row':''));
-        add(card,'h3',titleFor(r));add(card,'span',r.display_name||r.name,'secondary');if(r.automation)add(card,'span',r.automation.mode.replaceAll('_',' ')+' · '+r.automation.reason,'secondary');
+        add(card,'h3',titleFor(r));add(card,'span',r.display_name||r.name,'secondary');if(r.automation)add(card,'span',r.automation.mode.replaceAll('_',' ')+' · '+(r.automation.sleep_requested?'Sleep requested · ':'')+r.automation.reason,'secondary');
         const states=add(card,'div',undefined,'mobile-status');
         add(states,'span','Local: '+localState(r),'status '+(r.automation?.sleeping?'Listening':r.status||'Unknown'));
         add(states,'span','GitHub: '+(r.github||'—'),r.github?'status '+r.github:'muted');
@@ -988,7 +990,7 @@ function renderMobile(rs){
         for(const [label,value] of [['CPU %',fmt(r.cpu)],['RSS MB',fmt(r.ram)],['Queued',fmt(r.queued)]]){const metric=add(metrics,'div');add(metric,'small',label);add(metric,'strong',value)}
         const j=recent(r);if(j){const last=add(card,'div',undefined,'mobile-status');add(last,'span','Last: '+j.result,'status '+j.result);add(last,'small',duration(j.duration)+' · '+clock(j.finished))}
         const actions=add(card,'div',undefined,'mobile-actions');
-        if(r.manageable&&window.runnerControls)window.runnerControls(actions,r,true);
+        if(r.manageable&&window.runnerControls)window.runnerControls(actions,r,true,automation);
         const b=add(actions,'button',selectedRunner===r.id?'Hide details':'View details','detail-toggle');
         b.dataset.focusKey='mobile-'+r.id;b.setAttribute('aria-expanded',String(selectedRunner===r.id));b.setAttribute('aria-controls','runner-detail');b.setAttribute('aria-label',(selectedRunner===r.id?'Hide':'View')+' details for '+titleFor(r));
         b.onclick=()=>{selectedRunner=selectedRunner===r.id?null:r.id;redraw();if(selectedRunner)$('runner-detail').scrollIntoView({block:'nearest'})};
@@ -1001,24 +1003,27 @@ function renderTable(d){
     const managed=(d.runners||[]).filter(r=>r.local&&r.manageable);
     $('start-all').disabled=!managed.some(r=>r.status==='Stopped')||!!window.runnerControlPending?.();
     $('stop-all').disabled=!managed.some(r=>r.status==='Listening'&&r.github==='Idle')||!!window.runnerControlPending?.();
+    $('sleep-all').disabled=!d.automation?.manageable||!d.automation?.policy?.enabled||!!d.automation?.error||
+        !managed.some(r=>r.automation&&!r.automation.sleep_requested&&!(r.automation.sleeping&&r.automation.mode==='on_demand'))||
+        !!window.runnerControlPending?.();
     for(const r of rs){
         const tr=add(parent,'tr',undefined,r.status==='Active'?'active-row':attention(r)?'problem-row':'');
-        const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');if(r.automation)add(project,'span',r.automation.mode.replaceAll('_',' ')+' · '+r.automation.reason,'secondary');
+        const project=add(tr,'td');add(project,'span',titleFor(r),'runner-name');add(project,'span',r.display_name||r.name,'secondary');if(r.automation)add(project,'span',r.automation.mode.replaceAll('_',' ')+' · '+(r.automation.sleep_requested?'Sleep requested · ':'')+r.automation.reason,'secondary');
         add(add(tr,'td'),'span',localState(r),'status '+(r.automation?.sleeping?'Listening':r.status||'Unknown'));
         const gh=add(tr,'td');add(gh,'span',r.github||'—',r.github?'status '+r.github:'muted');if(r.github_error||r.queue_error)gh.title=[r.github_error,r.queue_error].filter(Boolean).join('\n');
         const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r);
         add(tr,'td',r.cpu==null?'—':fmt(r.cpu),'number');add(tr,'td',fmt(r.ram),'number');add(tr,'td',fmt(r.queued),'number');
         const j=recent(r),last=add(tr,'td',undefined,'last-result');add(last,'span',j?.result||'—',j?.result?'status '+j.result:'muted');if(j){add(last,'span',duration(j.duration),'secondary');last.title=j.name+' · '+clock(j.finished)}
-        const controls=add(tr,'td');if(r.manageable&&window.runnerControls)window.runnerControls(controls,r,true);else add(controls,'span','—','muted');
+        const controls=add(tr,'td');if(r.manageable&&window.runnerControls)window.runnerControls(controls,r,true,d.automation);else add(controls,'span','—','muted');
         const b=add(add(tr,'td'),'button',selectedRunner===r.id?'Hide':'View','detail-toggle');b.dataset.focusKey=r.id;b.setAttribute('aria-expanded',String(selectedRunner===r.id));b.setAttribute('aria-controls','runner-detail');b.setAttribute('aria-label',(selectedRunner===r.id?'Hide':'View')+' details for '+titleFor(r));b.onclick=()=>{selectedRunner=selectedRunner===r.id?null:r.id;redraw();if(selectedRunner)$('runner-detail').scrollIntoView({block:'nearest'})};
     }
     if(!rs.length){const cell=add(add(parent,'tr'),'td','No runners match the current filters.','empty');cell.colSpan=10}
-    renderMobile(rs);
+    renderMobile(rs,d.automation);
     renderDetails(d,rs);
     if(focusKey){const target=[...document.querySelectorAll('[data-focus-key]')].find(e=>e.dataset.focusKey===focusKey);if(target&&!target.disabled)target.focus({preventScroll:true})}
 }
 function redraw(){if(lastData)renderTable(lastData)}
-$('start-all').onclick=()=>window.runnerBulkControl?.('start');$('stop-all').onclick=()=>window.runnerBulkControl?.('stop');
+$('start-all').onclick=()=>window.runnerBulkControl?.('start');$('stop-all').onclick=()=>window.runnerBulkControl?.('stop');$('sleep-all').onclick=()=>window.runnerBulkControl?.('sleep');
 for(const id of ['runner-search','runner-filter','runner-sort'])$(id).addEventListener(id==='runner-search'?'input':'change',redraw);
 let statusRequest=null;
 async function refresh(force=false){
