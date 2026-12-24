@@ -289,4 +289,4 @@ def manage_agent(info, action, busy, home=None, execute=run):
         code, _ = execute(argv)
         if code:
             raise RuntimeError("launchctl start failed")
-    return "Request completed; refresh to verify runner state"
+    return "Request completed; verifying runner state"
