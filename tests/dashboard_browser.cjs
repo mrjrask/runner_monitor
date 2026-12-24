@@ -40,9 +40,32 @@ const {chromium} = require('playwright');
             snapshot.queue_policy.paused=action==='pause';
             return route.fulfill({json:{paused:snapshot.queue_policy.paused,message:action==='pause'?'Guarded builds paused; running builds continue':'Guarded builds resumed'}});
         });
-        await page.route('**/api/control',route=>{controlRequest=route.request().postDataJSON();return route.fulfill({json:{message:'Request completed'}})});
+        let serverToken=null, renewals=0, controlAttempts=0, appliedControls=0, statusReads=0, controlFailure=null;
+        await page.route('**/api/control-session',route=>{
+            assert.equal(route.request().headers()['x-runner-session'],'refresh');
+            renewals++;
+            return route.fulfill({json:{token:serverToken}});
+        });
+        await page.route('**/api/control',route=>{
+            controlAttempts++;
+            if(controlFailure==='html')return route.fulfill({status:403,contentType:'text/html',body:'<h1>Forbidden</h1>'});
+            if(controlFailure==='network')return route.abort('failed');
+            if(serverToken && route.request().headers()['x-runner-control']!==serverToken)
+                return route.fulfill({status:403,json:{code:'session_expired',message:'Management session expired'}});
+            controlRequest=route.request().postDataJSON();
+            appliedControls++;
+            if(serverToken){
+                for(const runner of snapshot.runners){
+                    if((controlRequest.id==='all'||runner.id===controlRequest.id)&&runner.status!=='Active'){
+                        runner.status=controlRequest.action==='start'?'Listening':'Stopped';
+                        runner.github=controlRequest.action==='start'?'Idle':'Offline';
+                    }
+                }
+            }
+            return route.fulfill({json:{message:'Request completed'}});
+        });
         await page.route('**/api/storage',route=>route.fulfill({json:{runners:[],history:[],events:[],recovered_bytes:0,free_bytes:30*1073741824,policy:{auto_cleanup:true,idle_minutes:10,low_free_gib:25,min_free_gib:10,log_retention_days:14}}}));
-        await page.route('**/api/status',route=>route.fulfill({json:snapshot}));
+        await page.route('**/api/status',route=>{statusReads++;return route.fulfill({json:snapshot})});
         await page.route('**/api/history?*',route=>{
             historyHours=new URL(route.request().url()).searchParams.get('hours');
             return route.fulfill({json:{...report,hours:Number(historyHours),step:historyHours==='17520'?86400:historyHours==='168'?1800:300}});
@@ -75,6 +98,43 @@ const {chromium} = require('playwright');
         await page.getByRole('button',{name:'Stop all',exact:true}).click();
         await page.getByText('Request completed',{exact:true}).waitFor();
         assert.deepEqual(controlRequest,{id:'all',action:'stop'});
+        // Simulate monitor restarts while the same browser tab stays open.
+        // Disabling periodic polling proves the control itself causes a refresh.
+        await page.getByRole('button',{name:'Pause refresh'}).click();
+        await page.waitForFunction(()=>!window.runnerControlPending());
+        const apexRow=page.locator('#runners tr').filter({hasText:'mrjrask/apex'});
+        async function afterRestart(button,request,expected,confirmOperation=false){
+            serverToken='restarted-token-'+(renewals+1);
+            const before={renewals,controlAttempts,appliedControls,statusReads};
+            if(confirmOperation)page.once('dialog',dialog=>dialog.accept());
+            await button.click();
+            await page.waitForFunction(()=>!window.runnerControlPending());
+            assert.deepEqual(controlRequest,request);
+            assert.equal(renewals,before.renewals+1);
+            assert.equal(controlAttempts,before.controlAttempts+2);
+            assert.equal(appliedControls,before.appliedControls+1);
+            assert.ok(statusReads>before.statusReads,'management must refresh even while paused');
+            assert.match(await apexRow.innerText(),expected);
+        }
+        await afterRestart(page.getByRole('button',{name:'stop mrjrask/apex',exact:true}),{id:'r2',action:'stop'},/Stopped/,true);
+        await afterRestart(page.getByRole('button',{name:'start mrjrask/apex',exact:true}),{id:'r2',action:'start'},/Listening/);
+        await afterRestart(page.getByRole('button',{name:'Stop all',exact:true}),{id:'all',action:'stop'},/Stopped/,true);
+        await afterRestart(page.getByRole('button',{name:'Start all',exact:true}),{id:'all',action:'start'},/Listening/,true);
+        assert.match(await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).innerText(),/Active/);
+        for(const failure of ['html','network']){
+            controlFailure=failure;
+            const before={controlAttempts,renewals,appliedControls};
+            page.once('dialog',dialog=>dialog.accept());
+            await page.getByRole('button',{name:'stop mrjrask/apex',exact:true}).click();
+            await page.waitForFunction(()=>!window.runnerControlPending());
+            assert.equal(controlAttempts,before.controlAttempts+1,'ambiguous failures must not retry');
+            assert.equal(renewals,before.renewals);
+            assert.equal(appliedControls,before.appliedControls);
+            await page.getByText(failure==='html'?/Management access denied \(HTTP 403\)/:/Monitor connection interrupted/).waitFor();
+        }
+        controlFailure=null;
+        await page.getByRole('button',{name:'Resume refresh'}).click();
+
         await page.getByRole('button',{name:'Storage',exact:true}).click();
         await page.getByText('Runner storage management',{exact:true}).waitFor();
         await page.getByRole('button',{name:'Completed jobs'}).click();
