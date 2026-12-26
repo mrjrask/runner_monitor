@@ -111,10 +111,27 @@ const {chromium} = require('playwright');
         assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:42},1000)),'in 0m 42s, 1m 42s ago');
         assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:0},1000)),'in 0m 0s, 1m 0s ago');
         assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:0},939)),'in 0m 0s, 0m 0s ago');
-        assert.equal(await page.evaluate(()=>lastResultTiming({finished:1000,duration:7},87392)),'in 0m 7s, 23h 59m 59s ago');
-        assert.equal(await page.evaluate(()=>lastResultTiming({finished:1000,duration:7},87393)),'in 0m 7s, 1d 0h 0m 0s ago');
-        assert.equal(await page.evaluate(()=>lastResultTiming({finished:1000,duration:7},867610)),'in 0m 7s, 10d 0h 43m 37s ago');
-        assert.match(await page.locator('#runners tr').filter({hasText:'mrjrask/riptide'}).locator('.last-result .secondary').innerText(),/^in 0m 7s, 10d 0h \d+m \d+s ago$/);
+        // All age thresholds, including the user's ten-day example.
+        const elapsedCases=[
+            [3599,'59m 59s'],[3600,'1h 0m'],[7199,'1h 59m'],[7200,'2h'],
+            [172799,'47h'],[172800,'2d 0h'],[604799,'6d 23h'],[604800,'1w 0d'],
+            [2419199,'3w 6d'],[2419200,'1mo 0w'],[866617,'1w 3d']
+        ];
+        for(const [seconds,expected] of elapsedCases){
+            assert.equal(await page.evaluate(s=>lastResultTiming({finished:1000,duration:7},993+s),seconds),'in 0m 7s, '+expected+' ago');
+        }
+        const calendarCases=[
+            ['2024-01-31','2024-02-28','1mo 0w'],
+            ['2024-01-31','2024-02-29','1mo 0w'],
+            ['2025-01-31','2025-03-07','1mo 1w'],
+            ['2025-01-31','2026-02-27','12mo 3w'],
+            ['2025-01-31','2026-02-28','more than 1 year'],
+            ['2025-01-31','2026-02-27T23:59:59Z','12mo 3w']
+        ];
+        for(const [began,ended,expected] of calendarCases){
+            assert.equal(await page.evaluate(([s,e])=>lastResultTiming({finished:Date.parse(s)/1000+7,duration:7},Date.parse(e)/1000),[began,ended]),'in 0m 7s, '+expected+' ago');
+        }
+        assert.equal(await page.locator('#runners tr').filter({hasText:'mrjrask/riptide'}).locator('.last-result .secondary').innerText(),'in 0m 7s, 1w 3d ago');
         assert.equal(await page.locator('#runners tr').filter({hasText:'mrjrask/color'}).locator('.last-result .secondary').innerText(),'Duration and start time unavailable');
         assert.equal(await page.getByRole('button',{name:'Sleep all',exact:true}).isDisabled(),true);
         await page.getByRole('button',{name:'Automation',exact:true}).click();
@@ -331,7 +348,7 @@ const {chromium} = require('playwright');
         assert.match(await cards.first().innerText(),/42% tests/);
         assert.match(await cards.filter({hasText:'mrjrask/desk_display'}).innerText(),/in 0m 42s, (?:\d+h )?\d+m \d+s ago/);
         assert.match(await cards.filter({hasText:'mrjrask/color'}).innerText(),/Duration and start time unavailable/);
-        assert.match(await cards.filter({hasText:'mrjrask/riptide'}).innerText(),/in 0m 7s, 10d 0h \d+m \d+s ago/);
+        assert.match(await cards.filter({hasText:'mrjrask/riptide'}).innerText(),/in 0m 7s, 1w 3d ago/);
         await page.getByRole('searchbox',{name:'Find a runner'}).fill('apex');
         assert.equal(await cards.count(),1);
         await cards.first().getByRole('button',{name:'View details for mrjrask/apex'}).click();
