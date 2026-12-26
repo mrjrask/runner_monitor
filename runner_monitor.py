@@ -942,10 +942,38 @@ const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=docume
 let paused=false,lastData=null,selectedRunner=null;
 $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
 const recent=r=>(r.history||[])[0];
+function startAge(start,now){
+    const hour=3600,day=24*hour,week=7*day;
+    const age=Math.max(0,Math.floor(now-start));
+    if(age<hour)return duration(age);
+    if(age<2*hour)return Math.floor(age/hour)+'h '+Math.floor(age%hour/60)+'m';
+    if(age<48*hour)return Math.floor(age/hour)+'h';
+    if(age<week)return Math.floor(age/day)+'d '+Math.floor(age%day/hour)+'h';
+    if(age<4*week)return Math.floor(age/week)+'w '+Math.floor(age%week/day)+'d';
+    // Use calendar months in UTC, clamping anniversaries to the last day
+    // of shorter months (e.g. January 31 -> February 28 or 29).
+    const began=new Date(start*1000),end=new Date(now*1000);
+    const anniversary=n=>{
+        const date=new Date(began),originalDay=date.getUTCDate();
+        date.setUTCDate(1);
+        date.setUTCMonth(date.getUTCMonth()+n);
+        const monthEnd=new Date(date);
+        monthEnd.setUTCMonth(monthEnd.getUTCMonth()+1,0);
+        date.setUTCDate(Math.min(originalDay,monthEnd.getUTCDate()));
+        return date.getTime()/1000;
+    };
+    let months=(end.getUTCFullYear()-began.getUTCFullYear())*12+end.getUTCMonth()-began.getUTCMonth();
+    if(anniversary(months)>now)months--;
+    if(months>=13)return 'more than 1 year';
+    // Honor the 28-day display cutoff even before the first calendar anniversary.
+    if(months<1)return '1mo 0w';
+    return months+'mo '+Math.floor((now-anniversary(months))/week)+'w';
+}
 function lastResultTiming(j,now=Date.now()/1000){
     if(!Number.isFinite(j.duration)||j.duration<0)return 'Duration and start time unavailable';
     const elapsed='in '+duration(j.duration);
-    return Number.isFinite(j.finished)&&j.finished>0?elapsed+', '+duration(now-(j.finished-j.duration))+' ago':elapsed+', start time unavailable';
+    if(!Number.isFinite(j.finished)||j.finished<=0)return elapsed+', start time unavailable';
+    return elapsed+', '+startAge(j.finished-j.duration,now)+' ago';
 }
 const attention=r=>(!r.automation?.sleeping&&(!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)))||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
 const localState=r=>r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
