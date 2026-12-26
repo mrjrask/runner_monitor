@@ -22,7 +22,7 @@ const {chromium} = require('playwright');
             manageable:true,queued:0,github_updated:now,
             progress:name==='ski'?{phase:'pytest tests',percent:42,kind:'tests'}:null,
             job:name==='ski'?{name:'ios',project:'mrjrask/ski',started:now-40}:null,
-            history:[{name:'quality',result:name==='apex'?'Failed':'Succeeded',finished:now-60,duration:42,project:'mrjrask/'+name}]
+            history:[{name:'quality',result:name==='apex'?'Failed':'Succeeded',finished:now-60,duration:name==='color'?null:42,project:'mrjrask/'+name}]
         }));
         const snapshot={host:'emm5pro.local',cores:15,runners,hosts:[],updated:now,github_enabled:true,
             host_metrics:{cpu_percent:30.4,memory_used_gib:17.7,memory_total_gib:24,
@@ -106,6 +106,12 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        const resultCell=page.locator('#runners tr').filter({hasText:'mrjrask/desk_display'}).locator('.last-result .secondary');
+        assert.match(await resultCell.innerText(),/^in 0m 42s, (?:\d+h )?\d+m \d+s ago$/);
+        assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:42},1000)),'in 0m 42s, 1m 42s ago');
+        assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:0},1000)),'in 0m 0s, 1m 0s ago');
+        assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:0},939)),'in 0m 0s, 0m 0s ago');
+        assert.equal(await page.locator('#runners tr').filter({hasText:'mrjrask/color'}).locator('.last-result .secondary').innerText(),'Duration and start time unavailable');
         assert.equal(await page.getByRole('button',{name:'Sleep all',exact:true}).isDisabled(),true);
         await page.getByRole('button',{name:'Automation',exact:true}).click();
         await page.getByRole('checkbox',{name:'Enable automatic management'}).check();
@@ -319,6 +325,8 @@ const {chromium} = require('playwright');
         assert.equal(await page.locator('.runner-table').isVisible(),false);
         assert.match(await cards.first().innerText(),/mrjrask\/ski/);
         assert.match(await cards.first().innerText(),/42% tests/);
+        assert.match(await cards.filter({hasText:'mrjrask/desk_display'}).innerText(),/in 0m 42s, (?:\d+h )?\d+m \d+s ago/);
+        assert.match(await cards.filter({hasText:'mrjrask/color'}).innerText(),/Duration and start time unavailable/);
         await page.getByRole('searchbox',{name:'Find a runner'}).fill('apex');
         assert.equal(await cards.count(),1);
         await cards.first().getByRole('button',{name:'View details for mrjrask/apex'}).click();
