@@ -945,7 +945,11 @@ const recent=r=>(r.history||[])[0];
 function lastResultTiming(j,now=Date.now()/1000){
     if(!Number.isFinite(j.duration)||j.duration<0)return 'Duration and start time unavailable';
     const elapsed='in '+duration(j.duration);
-    return Number.isFinite(j.finished)&&j.finished>0?elapsed+', '+duration(now-(j.finished-j.duration))+' ago':elapsed+', start time unavailable';
+    if(!Number.isFinite(j.finished)||j.finished<=0)return elapsed+', start time unavailable';
+    const age=Math.max(0,Math.floor(now-(j.finished-j.duration)));
+    const days=Math.floor(age/86400),remainder=age%86400;
+    const ageText=days?days+'d '+Math.floor(remainder/3600)+'h '+duration(remainder%3600):duration(age);
+    return elapsed+', '+ageText+' ago';
 }
 const attention=r=>(!r.automation?.sleeping&&(!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)))||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
 const localState=r=>r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
