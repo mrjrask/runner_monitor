@@ -114,6 +114,33 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(out["queue_runs"][0]["name"], "Quality")
         self.assertIn("github_error", rm.gh_data({"gitHubUrl": "https://example.org/a/b", "agentId": 1}, {}, "gh"))
 
+    def test_github_poll_budget_includes_scan_time(self):
+        # 23 repositories, five API queries each, 40 seconds of scanning.
+        self.assertEqual(rm.github_poll_delay(60, 115, 40), 98)
+        self.assertEqual(rm.github_poll_delay(60, 5, 10), 50)
+        self.assertEqual(rm.github_poll_delay(60, 115, 200), 0)
+
+    def test_github_poll_shares_scope_cache_and_keeps_runner_results(self):
+        import threading
+        requests = []
+        def fake(gh, endpoint):
+            requests.append(endpoint)
+            if '/runners/' in endpoint:
+                rid = int(endpoint.split('/')[-1])
+                return {'id': rid, 'name': 'runner-' + str(rid), 'status': 'offline',
+                        'busy': False, 'labels': [{'name': 'self-hosted'}]}, None
+            return {'total_count': 0, 'workflow_runs': []}, None
+        runners = [{'id': str(i), 'scope': 'https://github.com/owner/' + scope,
+                    'runner_id': i, 'name': 'runner-' + str(i)}
+                   for i, scope in [(1, 'one'), (2, 'one'), (3, 'two')]]
+        with patch.object(rm, 'github_api', fake):
+            cache, results, limited = rm.github_poll('gh', runners, threading.Event())
+        self.assertFalse(limited)
+        self.assertEqual(set(results), {'1', '2', '3'})
+        self.assertTrue(all(r['runner_verified'] for r in results.values()))
+        self.assertEqual(len(requests), 11)  # 3 runner checks + 4 queue checks per scope
+        self.assertEqual(len(cache), 11)
+
     def test_github_queue_independent_of_runner_permissions(self):
         def fake(gh, endpoint):
             if "/runners/" in endpoint:
