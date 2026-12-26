@@ -942,6 +942,11 @@ const $=id=>document.getElementById(id);const node=(tag,text,cls)=>{let e=docume
 let paused=false,lastData=null,selectedRunner=null;
 $('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume refresh':'Pause refresh';if(!paused)refresh()};
 const recent=r=>(r.history||[])[0];
+function lastResultTiming(j,now=Date.now()/1000){
+    if(!Number.isFinite(j.duration)||j.duration<0)return 'Duration and start time unavailable';
+    const elapsed='in '+duration(j.duration);
+    return Number.isFinite(j.finished)&&j.finished>0?elapsed+', '+duration(now-(j.finished-j.duration))+' ago':elapsed+', start time unavailable';
+}
 const attention=r=>(!r.automation?.sleeping&&(!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)))||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
 const localState=r=>r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
 const priority=r=>r.status==='Active'?0:attention(r)?1:2;
@@ -1014,7 +1019,7 @@ function renderMobile(rs,automation){
         if(r.job||r.status==='Active'){const job=add(card,'div',undefined,'mobile-job');add(job,'strong',r.job?.name||'Active worker');if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r)}
         const metrics=add(card,'div',undefined,'mobile-metrics');
         for(const [label,value] of [['CPU %',fmt(r.cpu)],['RSS MB',fmt(r.ram)],['Queued',fmt(r.queued)]]){const metric=add(metrics,'div');add(metric,'small',label);add(metric,'strong',value)}
-        const j=recent(r);if(j){const last=add(card,'div',undefined,'mobile-status');add(last,'span','Last: '+j.result,'status '+j.result);add(last,'small',duration(j.duration)+' · '+clock(j.finished))}
+        const j=recent(r);if(j){const last=add(card,'div',undefined,'mobile-status');add(last,'span','Last: '+j.result,'status '+j.result);add(last,'small',lastResultTiming(j));last.title=j.name+' · '+clock(j.finished)}
         const actions=add(card,'div',undefined,'mobile-actions');
         if(r.manageable&&window.runnerControls)window.runnerControls(actions,r,true,automation);
         const b=add(actions,'button',selectedRunner===r.id?'Hide details':'View details','detail-toggle');
@@ -1039,7 +1044,7 @@ function renderTable(d){
         const gh=add(tr,'td');add(gh,'span',r.github||'—',r.github?'status '+r.github:'muted');if(r.github_error||r.queue_error)gh.title=[r.github_error,r.queue_error].filter(Boolean).join('\n');
         const job=add(tr,'td',undefined,'job-cell');add(job,'span',r.job?.name||(r.status==='Active'?'Active worker':'—'));if(r.job)add(job,'span',duration(Date.now()/1000-r.job.started),'secondary');showProgress(job,r);
         add(tr,'td',r.cpu==null?'—':fmt(r.cpu),'number');add(tr,'td',fmt(r.ram),'number');add(tr,'td',fmt(r.queued),'number');
-        const j=recent(r),last=add(tr,'td',undefined,'last-result');add(last,'span',j?.result||'—',j?.result?'status '+j.result:'muted');if(j){add(last,'span',duration(j.duration),'secondary');last.title=j.name+' · '+clock(j.finished)}
+        const j=recent(r),last=add(tr,'td',undefined,'last-result');add(last,'span',j?.result||'—',j?.result?'status '+j.result:'muted');if(j){add(last,'span',lastResultTiming(j),'secondary');last.title=j.name+' · '+clock(j.finished)}
         const controls=add(tr,'td');if(r.manageable&&window.runnerControls)window.runnerControls(controls,r,true,d.automation);else add(controls,'span','—','muted');
         const b=add(add(tr,'td'),'button',selectedRunner===r.id?'Hide':'View','detail-toggle');b.dataset.focusKey=r.id;b.setAttribute('aria-expanded',String(selectedRunner===r.id));b.setAttribute('aria-controls','runner-detail');b.setAttribute('aria-label',(selectedRunner===r.id?'Hide':'View')+' details for '+titleFor(r));b.onclick=()=>{selectedRunner=selectedRunner===r.id?null:r.id;redraw();if(selectedRunner)$('runner-detail').scrollIntoView({block:'nearest'})};
     }
