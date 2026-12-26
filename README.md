@@ -262,7 +262,7 @@ are unchanged.
   limits. **Manual:** no automatic start/stop. **Disabled:** no automatic wake-up;
   an already running service stops only after safe idle checks; use manual Stop
   if immediate shutdown is desired.
-- Defaults: 60-second poll delay (plus request time), five-minute cooldown, two
+- Defaults: 60-second minimum start-to-start poll interval, five-minute cooldown, two
   running local services maximum for auto-start, 8 GiB estimated memory headroom,
   pressure checks enabled, and no new automatic starts during guarded-build pause
   or serious/critical thermal pressure. The cap includes manually running services
@@ -272,7 +272,7 @@ are unchanged.
 - Manual Stop changes managed runners to Disabled after a successful request;
   manual Start from Disabled changes it to Manual, or holds an On Demand runner
   awake for one hour. Manual Restart also holds an On Demand runner awake.
-- GitHub API rate limits trigger backoff; polling is slowed dynamically to reserve
+- GitHub API rate limits trigger backoff; independent repository scopes are scanned concurrently (up to four at once), and the start-to-start interval is lengthened dynamically to reserve
   part of the request allowance. Truncated job/run lists, unverified registration,
   missing telemetry or API failures defer automatic actions. Huge queues may need
   manual Start. API permissions must include reading Actions jobs and runner details.

@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -364,6 +365,44 @@ def gh_data(config, cache, gh):
     return out
 
 
+def github_poll(gh, runners, stop):
+    """Poll independent repository scopes concurrently, sharing requests per scope."""
+    groups = {}
+    for runner in runners:
+        groups.setdefault(runner.get('scope'), []).append(runner)
+    limited = threading.Event()
+
+    def scan(group):
+        cache, results = {}, {}
+        for runner in group:
+            if stop.is_set() or limited.is_set():
+                break
+            try:
+                data = gh_data({'gitHubUrl': runner['scope'], 'agentId': runner.get('runner_id'),
+                                'agentName': runner['name']}, cache, gh)
+                results[runner['id']] = {**data, 'github_updated': time.time()}
+                if any('rate limit' in str(data.get(key, '')).lower()
+                       for key in ('github_error', 'queue_error')):
+                    limited.set()
+            except Exception:
+                results[runner['id']] = {'github': 'Unavailable', 'github_error': 'Unexpected GitHub polling error',
+                                         'github_updated': time.time()}
+        return cache, results
+
+    cache, results = {}, {}
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='github-poll') as pool:
+        for group_cache, group_results in pool.map(scan, groups.values()):
+            cache.update(group_cache)
+            results.update(group_results)
+    return cache, results, limited.is_set()
+
+
+def github_poll_delay(poll_seconds, requests, elapsed):
+    """Budget the complete start-to-start cycle, not an extra sleep after scanning."""
+    interval = max(poll_seconds, (requests * 3600 + 2999) // 3000)
+    return max(0, interval - elapsed)
+
+
 def config_value(config, key, default=None):
     """Runner settings have appeared with different JSON key capitalization."""
     if not isinstance(config, dict):
@@ -650,24 +689,11 @@ class Monitor:
 
     def api_loop(self):
         while not self.stop.is_set():
+            started = time.monotonic()
             self.api_wake.clear()
-            cache, new = {}, {}
-            rate_limited = False
             with self.lock:
                 runners = list(self.local) + [r for remote in self.remotes.values() for r in remote['runners']]
-            for r in runners:
-                if self.stop.is_set():
-                    break
-                try:
-                    data = gh_data({'gitHubUrl': r['scope'], 'agentId': r.get('runner_id'),
-                                    'agentName': r['name']}, cache, self.gh)
-                    new[r['id']] = {**data, 'github_updated': time.time()}
-                    if any('rate limit' in str(data.get(key, '')).lower() for key in ('github_error', 'queue_error')):
-                        rate_limited = True
-                        break
-                except Exception:
-                    new[r['id']] = {'github': 'Unavailable', 'github_error': 'Unexpected GitHub polling error',
-                                    'github_updated': time.time()}
+            cache, new, rate_limited = github_poll(self.gh, runners, self.stop)
             with self.lock:
                 self.api = new
             self.local_wake.set()
@@ -692,7 +718,7 @@ class Monitor:
             # Leave budget for job-detail lookups, other GitHub clients and retries.
             # Count cached requests, including job lookups, with a conservative 3k/h ceiling.
             delay = self.auto.policy['poll_seconds'] if self.auto.policy['enabled'] else 60
-            delay = max(delay, (len(cache) * 3600 + 2999) // 3000)
+            delay = github_poll_delay(delay, len(cache), time.monotonic() - started)
             if rate_limited or any('rate limit' in str(error or '').lower() for _, error in cache.values()):
                 self.auto.reasons.update({r['id']: 'GitHub API rate limit; backing off' for r in runners})
                 self.stop.wait(300)
