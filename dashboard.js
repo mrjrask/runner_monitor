@@ -369,7 +369,7 @@
     const autoInputs = {};
     for(const [key,label,kind,min,max] of [
         ['enabled','Enable automatic management','checkbox'],
-        ['poll_seconds','Poll delay (seconds)','number',30,300],
+        ['poll_seconds','Minimum poll interval (seconds)','number',30,300],
         ['idle_minutes','Idle cooldown (minutes)','number',1,60],
         ['max_running','Maximum running services','number',1,100],
         ['headroom_gib','Preferred memory headroom (GiB)','number',0,128],
@@ -382,7 +382,7 @@
     }
     const autoSave=append(autoForm,'button','Save automatic settings');
     const autoNotice=append(automation,'p','','notice');autoNotice.setAttribute('role','status');
-    append(automation,'p','Manual Start holds on-demand runners for one hour; Sleep enters On Demand and bypasses the idle cooldown when safe; Stop disables automatic wake-up. Start All bypasses the automatic cap. Existing CI build limits remain unchanged.','subtle');
+    append(automation,'p','GitHub polling is API-rate-budgeted, so the actual interval may be longer than the minimum. Manual Start holds on-demand runners for one hour; Sleep enters On Demand and bypasses the idle cooldown when safe; Stop disables automatic wake-up. Start All bypasses the automatic cap. Existing CI build limits remain unchanged.','subtle');
     append(automation,'p','Persistent GitHub runners have a small job-assignment race during shutdown. Automatic management requires confirmed service, queue and registration state. Long-offline runners get a registration heartbeat when resources permit.','subtle');
     const modes=[['manual','Manual'],['on_demand','On Demand'],['always_on','Always On'],['disabled','Disabled']];
     const bulkLine=append(automation,'div',undefined,'controls');
