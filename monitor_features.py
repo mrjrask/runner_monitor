@@ -114,7 +114,7 @@ class History:
                     state = "Sleeping"
                 elif r.get("github") == "Offline":
                     state = "Offline"
-                if state != "Unknown" and r.get("cpu") is not None:
+                if not r.get("process_error") and state != "Unknown" and r.get("cpu") is not None:
                     db.execute("INSERT OR IGNORE INTO samples VALUES (?,?,?,?,?)",
                                (key, bucket, r["cpu"], r["ram"], int(r["status"] == "Active")))
                 # An explicitly mapped dedicated runner may have earlier rows
@@ -137,6 +137,12 @@ class History:
                                 THEN excluded.project ELSE jobs.project END,
                             duration=COALESCE(jobs.duration, excluded.duration)
                         """, (key, r["scope"], j["name"], j["finished"], j["result"], j.get("duration"), project))
+                # Missing process telemetry is a monitor failure, not evidence of
+                # a runner outage. Keep the last verified availability state so
+                # recovery cannot emit a false offline/recovery notification.
+                # Job history above remains valid independently of this check.
+                if r.get("process_error"):
+                    continue
                 old = db.execute("SELECT state FROM states WHERE runner=?", (key,)).fetchone()
                 if old and old[0] != state:
                     if state in ("Stopped", "Offline", "Unknown") or old[0] in ("Stopped", "Offline", "Unknown"):

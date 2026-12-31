@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import datetime as dt
 import json
+import logging
 import os
 import plistlib
 import platform
@@ -34,6 +35,7 @@ POLICY_FILE = CONFIG_DIR / 'ci-policy.json'
 
 HOME = Path.home()
 EVENT = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*Z:\s*(?:Running job:\s*(.*)|Job (.*?) completed with result:\s*(\w+)|Listening for Jobs)', re.I)
+LOGGER = logging.getLogger(__name__)
 
 
 def command(*args, timeout=8):
@@ -98,10 +100,25 @@ def discover(extra):
 
 def process_table():
     rows = {}
-    output = command('/bin/ps', '-axo', 'pid=,ppid=,%cpu=,rss=,command=')
-    if output is None:
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,%cpu=,rss=,command='],
+                              capture_output=True, text=True, timeout=8)
+    except subprocess.TimeoutExpired:
+        # Never log process stdout: command arguments may contain credentials.
+        LOGGER.warning('Process check failed after %.2fs: ps timed out (limit 8s)',
+                       time.monotonic() - started)
         return None
-    for line in output.splitlines():
+    except (OSError, UnicodeError) as exc:
+        LOGGER.warning('Process check failed after %.2fs: %s (errno=%s)',
+                       time.monotonic() - started, type(exc).__name__, getattr(exc, 'errno', None))
+        return None
+    if proc.returncode:
+        detail = ' '.join(proc.stderr.split())[:500]
+        LOGGER.warning('Process check failed after %.2fs: ps exit=%s; stderr=%r',
+                       time.monotonic() - started, proc.returncode, detail)
+        return None
+    for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 4)
         if len(parts) != 5:
             continue
@@ -110,6 +127,10 @@ def process_table():
             rows[pid] = (parent, float(parts[2]), int(parts[3]), parts[4])
         except ValueError:
             continue
+    if not rows:
+        LOGGER.warning('Process check failed after %.2fs: ps returned no valid process rows',
+                       time.monotonic() - started)
+        return None
     return rows
 
 
@@ -521,7 +542,8 @@ def local_snapshot(args):
     runners = []
     for root, info in sorted(discover(args.root).items(), key=lambda x: str(x[0])):
         config = read_json(root / '.runner')
-        listener, worker, cpu, ram, count = runner_processes(root, info, rows or {})
+        listener, worker, cpu, ram, count = ((False, False, None, None, None) if rows is None else
+                                            runner_processes(root, info, rows))
         active, history = events(root, info)
         projects = getattr(args, 'projects', {})
         scope, project, repository_scoped = project_identity(root, info, config, projects)
@@ -537,6 +559,7 @@ def local_snapshot(args):
             'runner_id': config_value(config, 'agentId'), 'path': str(root),
             'service': info.get('label') or 'Manual / unregistered service',
             'status': status, 'cpu': cpu if rows is not None else None,
+            'process_error': rows is None,
             'ram': ram if rows is not None else None, 'processes': count,
             'job': active if worker else None, 'history': history,
             'progress': active_progress(root, config, active, rows) if worker else None,
@@ -545,7 +568,9 @@ def local_snapshot(args):
                                                         (str(info.get('label')) + '.plist')))
         })
     return {'runners': runners, 'updated': time.time(), 'host': host, 'cores': os.cpu_count() or 1,
-            'message': '' if runners else 'No local runners found. Use --root to specify an installation or its parent.'}
+            'message': ('Monitoring unavailable: process check failed. Retrying automatically; see service-error.log.'
+                        if rows is None else '' if runners else
+                        'No local runners found. Use --root to specify an installation or its parent.')}
 
 
 def save_workers(value, path=None, cores=None):
@@ -976,7 +1001,7 @@ function lastResultTiming(j,now=Date.now()/1000){
     return elapsed+', '+startAge(j.finished-j.duration,now)+' ago';
 }
 const attention=r=>(!r.automation?.sleeping&&(!['Active','Listening'].includes(r.status)||['Offline','Unavailable'].includes(r.github)))||!!r.github_error||!!r.queue_error||recent(r)?.result==='Failed';
-const localState=r=>r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
+const localState=r=>r.process_error?'Monitoring unavailable':r.automation?.sleeping?(r.automation.mode==='disabled'?'Disabled':'Sleeping'):(r.status||'Unknown');
 const priority=r=>r.status==='Active'?0:attention(r)?1:2;
 const titleFor=r=>r.project||r.scope||r.display_name||r.name||'Unknown project';
 function filteredRunners(data){
@@ -1004,7 +1029,7 @@ function renderDetails(data,visible){
     for(const [label,v] of [['Repository',titleFor(r)],['Host',r.host],['Registered name',r.name],['Runner ID',r.runner_id],['Installation',r.path],['Service',r.service],['Processes',r.processes],['GitHub updated',clock(r.github_updated)]]){const line=add(info,'div',undefined,'details-text');add(line,'small',label+': ');add(line,'span',v??'—')}
     if(r.github_error)add(info,'div',r.github_error,'warning');if(r.queue_error)add(info,'div','Queue: '+r.queue_error,'warning');
     const jobs=add(grid,'section');add(jobs,'h3','Current job');
-    add(jobs,'div',r.job?r.job.name:r.status==='Active'?'Active worker · name unavailable':'No active worker');
+    add(jobs,'div',r.process_error?'Monitoring unavailable · current job cannot be checked':r.job?r.job.name:r.status==='Active'?'Active worker · name unavailable':'No active worker');
     if(r.job)add(jobs,'div',(r.job.project||'Unknown project')+' · '+duration(Date.now()/1000-r.job.started)+' elapsed','path');showProgress(jobs,r);
     add(jobs,'h3','Management');if(!r.manageable)add(jobs,'div','Management unavailable','muted');else if(window.runnerControls)window.runnerControls(jobs,r,false,data.automation);
     const history=add(grid,'section');add(history,'h3','Recent completed jobs');const list=add(history,'div',undefined,'history');
@@ -1358,4 +1383,5 @@ def main():
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     main()

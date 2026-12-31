@@ -106,6 +106,33 @@ const {chromium} = require('playwright');
         await page.goto('http://127.0.0.1:18768/');
         await page.locator('#runners tr').filter({hasText:'mrjrask/ski'}).waitFor();
         assert.equal(await page.locator('#runners tr').count(),7);
+        // A failed shared process check must be identified as missing telemetry
+        // on desktop and mobile, while independently polled GitHub state stays visible.
+        await page.evaluate(()=>{
+            window.healthyFixture=lastData;
+            const failed=structuredClone(lastData);
+            failed.message='Monitoring unavailable: process check failed. Retrying automatically; see service-error.log.';
+            for(const r of failed.runners){
+                r.status='Unknown';r.process_error=true;r.cpu=null;r.ram=null;r.processes=null;r.job=null;
+                r.github='Offline';r.automation.sleeping=false;
+            }
+            render(failed);
+        });
+        assert.match(await page.locator('#message').innerText(),/Monitoring unavailable/);
+        const failedRow=page.locator('#runners tr').filter({hasText:'mrjrask/apex'});
+        assert.equal(await failedRow.locator('td').nth(1).innerText(),'Monitoring unavailable');
+        assert.equal(await failedRow.locator('td').nth(2).innerText(),'Offline');
+        assert.equal(await page.getByRole('button',{name:'Start all',exact:true}).isDisabled(),true);
+        assert.equal(await page.getByRole('button',{name:'Stop all',exact:true}).isDisabled(),true);
+        await failedRow.getByRole('button',{name:'View details for mrjrask/apex',exact:true}).click();
+        assert.match(await page.locator('#runner-detail').innerText(),/current job cannot be checked/);
+        await page.setViewportSize({width:390,height:844});
+        const failedCard=page.locator('.mobile-card').filter({hasText:'mrjrask/apex'});
+        assert.match(await failedCard.innerText(),/Local: Monitoring unavailable/);
+        await page.setViewportSize({width:1440,height:900});
+        await page.evaluate(()=>{selectedRunner=null;render(window.healthyFixture);delete window.healthyFixture});
+        assert.equal(await page.locator('#message').innerText(),'');
+        assert.equal(await page.locator('#runners tr').filter({hasText:'mrjrask/apex'}).locator('td').nth(1).innerText(),'Listening');
         const resultCell=page.locator('#runners tr').filter({hasText:'mrjrask/desk_display'}).locator('.last-result .secondary');
         assert.match(await resultCell.innerText(),/^in 0m 42s, (?:\d+h )?\d+m \d+s ago$/);
         assert.equal(await page.evaluate(()=>lastResultTiming({finished:940,duration:42},1000)),'in 0m 42s, 1m 42s ago');
