@@ -77,6 +77,8 @@ launchctl kickstart -k "gui/$(id -u)/com.mrjrask.runner-monitor"
 
 The service starts at user login and is restarted by launchd if it exits. It does not run before the user logs in. The dashboard remains available when its browser tab is closed. Logs are in ~/.local/state/runner-monitor/service.log and service-error.log. History is stored alongside them in history.sqlite3. The installer copies source into ~/.local/share/runner-monitor so the checkout may be moved.
 
+If the shared process check fails, local runner status shows **Monitoring unavailable** and CPU, RSS, process count and current job become unavailable until the next successful check. The GitHub column continues to show its independently polled status. Failed checks do not record availability changes or resource samples, so they cannot create a wave of false offline/recovery alerts. Confirmed changes are recorded when monitoring resumes. Timestamped diagnostics in `service-error.log` identify timeouts, execution/decoding failures, nonzero exit codes (with bounded stderr), or an empty/unreadable process listing. Process command lines and process-list stdout are never logged.
+
 To update after a new version is available:
 
 ```bash
